@@ -88,6 +88,32 @@ live in the `spawn_agent` / `fork_agent` descriptions.
 replace; the replaced surface itself is not configurable. The single switch is
 `blockBuiltinDelegation`, which turns the guard and the restriction off.
 
+## Activation capacity
+
+Installing this bundle sets the shared DSH subagent service's default
+`maxActiveSubagents` to **64** instead of 8. No separate settings change is needed
+on a standard profile without an explicit override. The bundle targets the
+existing `subagent` Host row; it does not create a second service or bypass the
+activation manager. This patch was checked against DSH `0.2.2-rc.5`.
+
+The limit counts all live or materializing descendants of one main agent across
+all levels, not only Forge children; the main agent consumes no slot. Finished
+activations release their slots after cleanup. This is a concurrency limit, not
+a limit on the number of children created over the conversation's lifetime.
+
+Saved user settings and higher-priority profile patches still win. If a user
+previously saved 8, installing or updating Forge does not overwrite that choice.
+The effective value can be changed or reset on **Plugins → Subagent → Limits →
+Subagent parallelism limit**. The Host's default recursion depth stays at 1;
+Forge's per-child `can_delegate` grant is unchanged.
+
+Capacity is still finite. If the effective pool is full, DSH rejects a new
+activation with `ACTIVATION_LIMIT_REACHED`; the agent should wait for completion,
+reuse existing agents, or finish the work itself rather than repeatedly retrying.
+Forge does not add a blocking retry queue: recursive parents waiting for children
+could otherwise occupy all available slots. More parallel children can increase
+memory use, token spend, and provider rate-limit pressure.
+
 ## Settings
 
 The page lives in **Settings → Built-in plugins → Subagent forge** (a tab in the

@@ -1,3 +1,12 @@
+# Raise the shared Host default; saved user settings still take precedence.
+# A targeted patch replaces the whole config. Keep the Host depth default at 1;
+# Forge controls its own delegation grant through can_delegate.
+- id: subagent
+  name: '@deepseek-ai/dsh-subagent'
+  config:
+    maxActiveSubagents: 64
+    maxDepth: 1
+
 - insert:
     - id: subagent-forge
       name: 'dsh-subagent-forge'

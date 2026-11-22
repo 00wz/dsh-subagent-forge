@@ -174,6 +174,26 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   pass('manifest and README require DSH >=0.2.2-rc.2 and exclude the legacy API')
 }
 
+// --- A3: the bundle raises capacity without inserting another runtime -------
+{
+  const patch = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8').replace(/\r\n/gu, '\n')
+  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
+  const operations = patch.split(/(?=^- )/mu).filter((part) => part.startsWith('- '))
+  assert.equal(operations.length, 2, 'one Host override and one Forge insert')
+  assert.equal(operations[0].trim(), [
+    '- id: subagent',
+    "  name: '@deepseek-ai/dsh-subagent'",
+    '  config:',
+    '    maxActiveSubagents: 64',
+    '    maxDepth: 1',
+  ].join('\n'), 'target the existing runtime and retain the default depth')
+  assert.match(operations[1], /^- insert:\n    - id: subagent-forge\n/u)
+  assert.doesNotMatch(operations[1], /@deepseek-ai\/dsh-subagent/u, 'do not insert a second runtime')
+  assert.match(readme, /Saved user settings and higher-priority profile patches still win/u)
+  assert.match(readme, /ACTIVATION_LIMIT_REACHED/u, 'document the finite capacity and recovery')
+  pass('bundle sets shared capacity to 64, preserves depth, and documents user precedence')
+}
+
 // --- B: first start seeds the allowlist from the live providers -------------
 {
   const dir = home('seed')

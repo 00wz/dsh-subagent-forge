@@ -26,7 +26,8 @@ window.__ModuleLoader__.load({
       save: 'Save',
       saving: 'Saving…',
       saved: 'Saved. New sessions see the updated tool.',
-      notApplied: 'The save was accepted but the new value did not come back. Check the plugin log.',
+      notApplied: 'The server returned a different model list. Your draft was kept; reload the page to review the applied configuration.',
+      invalidResponse: 'The server returned an invalid response.',
       loadFailed: 'Could not load the configuration.',
       saveFailed: 'Could not save the configuration.',
       retry: 'Retry',
@@ -53,7 +54,8 @@ window.__ModuleLoader__.load({
       save: 'Сохранить',
       saving: 'Сохраняем…',
       saved: 'Сохранено. Новые сессии увидят обновлённый инструмент.',
-      notApplied: 'Сохранение принято, но новое значение не вернулось. Проверьте лог плагина.',
+      notApplied: 'Сервер вернул другую конфигурацию. Черновик сохранён в форме; перезагрузите страницу, чтобы проверить применённое значение.',
+      invalidResponse: 'Сервер вернул некорректный ответ.',
       loadFailed: 'Не удалось загрузить конфигурацию.',
       saveFailed: 'Не удалось сохранить конфигурацию.',
       retry: 'Повторить',
@@ -104,12 +106,18 @@ window.__ModuleLoader__.load({
       error: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' },
     }
 
-    /** Same normalization as the plugin, so the saved value compares equal. */
+    /** Match Host normalization, but reject malformed responses instead of hiding them. */
     function normalize(list) {
+      if (!Array.isArray(list)) throw new Error('models must be an array')
       const seen = new Set()
       const out = []
-      for (const model of list ?? []) {
-        const route = (model.route ?? '').trim()
+      for (const model of list) {
+        if (model === null || typeof model !== 'object' || Array.isArray(model)
+          || typeof model.route !== 'string'
+          || (model.description !== undefined && typeof model.description !== 'string')) {
+          throw new Error('each model must have a string route and description')
+        }
+        const route = model.route.trim()
         if (route.length === 0 || seen.has(route)) continue
         seen.add(route)
         out.push({ route, description: model.description ?? '' })
@@ -117,94 +125,150 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    function configuration(value) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('configuration must be an object')
+      }
+      return { ...value, models: normalize(value.models) }
+    }
+
+    function errorMessage(error) {
+      return typeof error?.message === 'string' ? error.message : String(error)
+    }
+
     function Page(props) {
       const t = props.t
       const [state, setState] = React.useState({ phase: 'loading', value: null, dirty: false, message: '', error: '' })
+      // The ref is also a synchronous lock: disabled controls alone cannot stop
+      // two callbacks dispatched before React renders the new busy state.
+      const lifecycle = React.useRef({ mounted: false, operation: null, generation: 0, state })
+      const current = lifecycle.current
+      // Text edits may be batched before a render. Only a structural change or
+      // an applied remote value invalidates callbacks for the previous rows.
+      const generation = current.generation
+
+      function update(change) {
+        if (!current.mounted) return
+        current.state = typeof change === 'function' ? change(current.state) : change
+        setState(current.state)
+      }
+
+      function begin(phase) {
+        if (!current.mounted || current.operation !== null) return undefined
+        const operation = { controller: new AbortController() }
+        current.operation = operation
+        update((prev) => ({ ...prev, phase, error: '', message: '' }))
+        return operation
+      }
+
+      function active(operation) {
+        return current.mounted && current.operation === operation && !operation.controller.signal.aborted
+      }
+
+      function finish(operation, change, replacesDraft = false) {
+        if (!active(operation)) return
+        current.operation = null
+        if (replacesDraft) current.generation += 1
+        update(change)
+      }
+
+      async function request(url, operation, options = {}) {
+        const response = await fetch(url, { ...options, signal: operation.controller.signal })
+        let body
+        try {
+          body = await response.json()
+        } catch {
+          throw new Error(`${t('invalidResponse')} HTTP ${response.status}`)
+        }
+        if (!response.ok) throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${response.status}`)
+        if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'value')) {
+          throw new Error(t('invalidResponse'))
+        }
+        return body.value
+      }
 
       const load = React.useCallback(async () => {
-        setState((prev) => ({ ...prev, phase: 'loading', error: '' }))
+        // A retry callback retained from an old render cannot reload a live draft.
+        if (!['loading', 'error'].includes(current.state.phase)) return
+        const operation = begin('loading')
+        if (operation === undefined) return
         try {
-          const response = await fetch(ENDPOINT, { headers: { accept: 'application/json' } })
-          const body = await response.json().catch(() => ({}))
-          if (!response.ok) throw new Error(body.error || `${response.status}`)
-          setState({ phase: 'ready', value: body.value, dirty: false, message: '', error: '' })
+          const value = configuration(await request(ENDPOINT, operation, { headers: { accept: 'application/json' } }))
+          finish(operation, { phase: 'ready', value, dirty: false, message: '', error: '' }, true)
         } catch (error) {
-          setState({ phase: 'error', value: null, dirty: false, message: '', error: error.message })
+          finish(operation, { phase: 'error', value: null, dirty: false, message: '', error: errorMessage(error) })
         }
       }, [])
 
-      React.useEffect(() => { void load() }, [load])
+      React.useEffect(() => {
+        current.mounted = true
+        void load()
+        return () => {
+          current.mounted = false
+          const operation = current.operation
+          current.operation = null
+          operation?.controller.abort()
+        }
+      }, [load])
 
-      const setModel = (index, patch) => {
-        setState((prev) => {
-          const models = prev.value.models.map((model, at) => at === index ? { ...model, ...patch } : model)
-          return { ...prev, dirty: true, message: '', value: { ...prev.value, models } }
-        })
+      function editable() {
+        return current.mounted && current.operation === null && current.state.phase === 'ready'
+          && current.generation === generation
       }
 
-      const addModel = () => {
-        setState((prev) => ({
-          ...prev, dirty: true, message: '',
-          value: { ...prev.value, models: [...prev.value.models, { route: '', description: '' }] },
+      function editModels(change, structural = false) {
+        if (!editable()) return
+        if (structural) current.generation += 1
+        update((prev) => ({
+          ...prev, dirty: true, error: '', message: '',
+          value: { ...prev.value, models: change(prev.value.models) },
         }))
       }
 
-      const removeModel = (index) => {
-        setState((prev) => ({
-          ...prev, dirty: true, message: '',
-          value: { ...prev.value, models: prev.value.models.filter((_, at) => at !== index) },
-        }))
-      }
+      const setModel = (index, patch) => editModels((models) => models.map((model, at) => at === index ? { ...model, ...patch } : model))
+      const addModel = () => editModels((models) => [...models, { route: '', description: '' }], true)
+      const removeModel = (index) => editModels((models) => models.filter((_, at) => at !== index), true)
 
       const discover = async () => {
-        setState((prev) => ({ ...prev, phase: 'discovering', error: '', message: '' }))
+        if (!editable()) return
+        const operation = begin('discovering')
+        if (operation === undefined) return
         try {
-          const response = await fetch(CATALOG, { headers: { accept: 'application/json' } })
-          const body = await response.json().catch(() => ({}))
-          if (!response.ok) throw new Error(body.error || `${response.status}`)
-          setState((prev) => {
-            const models = prev.value.models ?? []
-            const known = new Set(models.map((model) => (model.route ?? '').trim()))
-            const added = (body.value?.models ?? []).filter((model) => !known.has(model.route))
+          const catalog = configuration(await request(CATALOG, operation, { headers: { accept: 'application/json' } }))
+          finish(operation, (prev) => {
+            const known = new Set(prev.value.models.map((model) => model.route.trim()))
+            const added = catalog.models.filter((model) => !known.has(model.route))
             return {
               ...prev,
               phase: 'ready',
-              value: { ...prev.value, models: [...models, ...added] },
+              value: { ...prev.value, models: [...prev.value.models, ...added] },
               dirty: prev.dirty || added.length > 0,
               message: added.length === 0 ? t('noneNew') : t('discovered'),
               error: '',
             }
-          })
+          }, true)
         } catch (error) {
-          setState((prev) => ({ ...prev, phase: 'ready', error: `${t('discoverFailed')} ${error.message}` }))
+          finish(operation, (prev) => ({ ...prev, phase: 'ready', error: `${t('discoverFailed')} ${errorMessage(error)}` }))
         }
       }
 
       const save = async () => {
-        setState((prev) => ({ ...prev, phase: 'saving', error: '' }))
-        const sent = state.value
+        if (!editable() || !current.state.dirty) return
+        const operation = begin('saving')
+        if (operation === undefined) return
         try {
-          const response = await fetch(ENDPOINT, {
+          const sent = configuration(current.state.value)
+          const value = configuration(await request(ENDPOINT, operation, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ value: sent }),
-          })
-          const body = await response.json().catch(() => ({}))
-          if (!response.ok) throw new Error(body.error || `${response.status}`)
-          for (let attempt = 0; attempt < 15; attempt += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 400))
-            const fresh = await fetch(ENDPOINT, { headers: { accept: 'application/json' } })
-            if (!fresh.ok) continue
-            const next = await fresh.json()
-            const sameModels = JSON.stringify(normalize(next.value?.models)) === JSON.stringify(normalize(sent.models))
-            if (sameModels) {
-              setState({ phase: 'ready', value: next.value, dirty: false, message: t('saved'), error: '' })
-              return
-            }
-          }
-          setState((prev) => ({ ...prev, phase: 'ready', error: t('notApplied') }))
+          }))
+          // POST is synchronous: its applied value is the acknowledgement. Do
+          // not poll GET, which can race another editor or replace a newer draft.
+          if (JSON.stringify(value.models) !== JSON.stringify(sent.models)) throw new Error(t('notApplied'))
+          finish(operation, { phase: 'ready', value, dirty: false, message: t('saved'), error: '' }, true)
         } catch (error) {
-          setState((prev) => ({ ...prev, phase: 'ready', error: `${t('saveFailed')} ${error.message}` }))
+          finish(operation, (prev) => ({ ...prev, phase: 'ready', error: `${t('saveFailed')} ${errorMessage(error)}` }))
         }
       }
 
@@ -232,16 +296,18 @@ window.__ModuleLoader__.load({
                 h('input', {
                   style: { ...S.input, ...S.mono },
                   value: model.route ?? '',
+                  disabled: busy,
                   placeholder: 'provider/model',
                   'aria-label': t('route'),
                   spellCheck: false,
                   autoComplete: 'off',
                   onChange: (event) => setModel(index, { route: event.target.value }),
                 }),
-                h('button', { type: 'button', style: S.ghost, onClick: () => removeModel(index) }, t('remove'))),
+                h('button', { type: 'button', style: S.ghost, onClick: () => removeModel(index), disabled: busy }, t('remove'))),
               h('textarea', {
                 style: { ...S.input, ...S.textarea },
                 value: description,
+                disabled: busy,
                 rows,
                 placeholder: t('descriptionPlaceholder'),
                 'aria-label': t('description'),

@@ -3,12 +3,12 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![dsh-plugin](https://img.shields.io/badge/topic-dsh--plugin-green)](https://github.com/topics/dsh-plugin)
 
-Replaces the built-in delegation tools with one configurable tool: the calling
+Replaces the built-in delegation tools with two configurable tools: the calling
 agent writes the child's system prompt, optionally its first user message, picks
 its model from a configurable allowlist (with descriptions the agent reads), sets
 a reasoning effort, and decides whether that child may start subagents of its own.
-The allowlist is seeded from the providers the profile configures, so it always
-matches the installation.
+The allowlist is initially seeded from the providers the profile configures.
+It is a saved snapshot; use discovery again after changing providers.
 
 ```bash
 # from a GitHub repository
@@ -72,7 +72,7 @@ runtime allows it, and refuses the call otherwise.
 
 The plugin replaces the whole tool surface of `@deepseek-ai/dsh-tool-subagent`:
 `subagent`, `subagent_fork` and `list_subagent_models` (`REPLACED_TOOLS` in
-`index.js`). One list, one mechanism:
+`lib/config.js`). One list, one mechanism:
 
 1. `tools.guard` denies execution of those names in every scope, including
    steps whose tool list was resolved before this plugin loaded.
@@ -133,10 +133,13 @@ providers** to re-read the live catalog, or delete
 `$DSH_HOME/subagent-forge/config.json` to seed again on the next start. A blank
 row is dropped and a repeated route keeps its first row.
 
-Edits are validated, applied to the live tool at once, and stored in
+Edits are validated, applied to the live tools, and stored atomically in
 `$DSH_HOME/subagent-forge/config.json`, which takes precedence over the bundle
-patch on the next start. A saved file always wins — including an empty list, which
-is honoured as-is: the tool then only inherits the parent route. Updating or
+patch on the next start. A failed update restores the previous tool registrations
+instead of leaving a partially registered deployment. Missing settings allow
+first-start seeding; malformed or unreadable settings report an error and are
+not silently replaced with a new catalog. A saved file always wins — including
+an empty list, which is honoured as-is: the tool then only inherits the parent route. Updating or
 reinstalling the package does not reset that file. If it still lists a removed
 provider, the routes come from the saved snapshot, not hardcoded defaults.
 Discovery adds current models; remove obsolete rows in Settings and save when
@@ -144,27 +147,63 @@ replacing the old snapshot. The write path is:
 
 ```
 page → POST /subagent-forge/config (loopback only)
-     → reconfigure(value): sanitize → file → re-register the tool
+     → instance.reconfigure(value): validate → replace registrations → atomic save
+       (restore previous registrations if the update fails)
 page → GET /subagent-forge/catalog
      → discoverModels(ctx): llm.listProviders → llm.listModels
 ```
 
 The route is registered by the plugin itself through the optional `webServer`
-service, so a headless profile keeps the tools and loses the page.
+service, so a headless profile keeps the tools and loses the page. While saving
+or discovering models, the form locks editing to avoid losing in-flight changes.
+Saving uses the applied configuration in the POST response without polling;
+leaving the page cancels outstanding client requests. Configuration POSTs require
+`Content-Type: application/json`. Browser writes must be same-origin and are
+rejected when marked cross-site; deliberate nonbrowser JSON clients may omit
+`Origin`. These checks supplement the loopback Host restriction.
 
 ## Durability
 
-Each child's spec is stored as JSON under
-`$DSH_HOME/subagent-forge/children/<sessionId>.json` and re-applied when the
-child resumes (the plugin re-registers the persona section and the restrictions
-on `agent/created`, which fires for resumes too). Losing that directory does not
-break a child; it only loses the custom persona on later resumes.
+Each child's spec is stored atomically as JSON under
+`$DSH_HOME/subagent-forge/children/<sessionId>.json` before initialization and
+re-applied when the child resumes (`agent/created` fires for resumes too). If
+startup is rejected, Forge removes the unpublished spec; successful specs stay
+available for later resumes. Keep this directory: it stores both the custom
+persona and the delegation grant. If a spec is missing, Forge cannot reconstruct
+those overrides from the sidecar alone.
+
+Per-agent persona and tool restrictions are owned by both the agent and the
+plugin. Reconfiguration replaces restrictions rather than accumulating them;
+agent disposal or plugin unload removes the corresponding registrations.
+
+## Host architecture
+
+The Host stays dependency-free plain ESM:
+
+- `index.js` creates one Forge instance per plugin context and owns its lifecycle.
+- `lib/config.js` validates configuration and defines the replaced tool surface.
+- `lib/models.js` discovers models and preflights route selection.
+- `lib/tools.js` builds the symmetric spawn/fork tools and their launch payloads.
+- `lib/registration.js` owns tool, guard, persona, and restriction registrations.
+- `lib/http.js` provides the optional instance-local settings bridge.
+- `lib/storage.js` reads sidecars and performs atomic writes.
+
+`createForge(ctx, config, options)` is the instance factory; its returned object
+provides `currentConfig()`, `reconfigure(value)`, `dispose()`, and `ready` for
+the first catalog discovery attempt (late-provider retries are owned timers). `apply(ctx, config)` is the Cordis plugin entry point.
+Await `dispose()` when calling it directly: registrations are removed immediately,
+but the injected service fiber can finish cleanup asynchronously. Unload and
+reconfiguration invalidate unpublished launches from the old generation.
+There is no module-global active instance. Integrations using the old standalone
+`currentConfig()` / `reconfigure()` exports must use their own factory instance
+instead. Existing saved configuration and child sidecars remain in the same
+locations.
 
 ## Repository checks
 
 ```bash
 npm run check   # encoding guard for shipped text files
-npm test        # behaviour tests for the plugin
+npm test        # Host lifecycle, storage, launch contract, and client logic tests
 ```
 
 Both scripts use Node built-ins only; neither `test/` nor `scripts/` is part of
@@ -173,11 +212,17 @@ the published package.
 ## Known limits
 
 - The child's composition (tool set) is inherited from the parent; only the
-  persona and the delegation grant are overridden per child.
+  persona and the delegation grant are overridden per child. If another plugin
+  owns the same persona section in the child's exact scope, Forge uses a separate
+  fallback section; that adds the custom persona but cannot guarantee removal of
+  the other plugin's text.
 - `workflow` is not blocked for agents that hold the grant.
 - The seeded allowlist is a snapshot of the providers registered at that moment;
   after changing the provider configuration, run the discovery again or delete
   `config.json`.
+- When upgrading from 1.3.x, restart DSH to clear restrictions and persona
+  registrations that the old version left on already resident agents. The new
+  lifecycle ownership cannot recover disposers lost by an older version.
 - Changing code of the installed package needs an application restart; the
   settings page itself needs one page refresh after installation.
 - After installation the browser must be reloaded once to load the client half.

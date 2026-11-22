@@ -10,6 +10,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { makeCtx } from './harness.mjs'
+import { runStorageTests } from './storage.mjs'
+import { runBackendTests } from './backend.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
@@ -60,77 +63,6 @@ function home (name) {
   return dir
 }
 
-/** Synthetic Cordis context: records registrations, serves web routes. */
-function makeCtx ({ llm, withWebServer = true } = {}) {
-  const registered = new Map()
-  const guards = []
-  const restrictions = []
-  const routes = []
-  const logs = []
-  const activations = []
-  const ctx = {
-    activations,
-    registered,
-    guards,
-    restrictions,
-    routes,
-    logs,
-    tools: {
-      register (tool) {
-        registered.set(tool.name, tool)
-        return () => registered.delete(tool.name)
-      },
-      guard (predicate) {
-        guards.push(predicate)
-        return () => guards.splice(guards.indexOf(predicate), 1)
-      },
-      restrict (spec) {
-        restrictions.push(spec)
-      },
-    },
-    agents: { list: () => [] },
-    subagents: {
-      async startActivation (spec) {
-        // DSH 0.2.2-rc.5 SubagentActivationSpec extends SubagentStartRequest:
-        // task fields are top-level, not wrapped in a legacy `request` object.
-        assert.ok(spec.parent, 'startActivation requires a top-level parent')
-        assert.ok(Array.isArray(spec.prompt), 'startActivation requires a top-level prompt')
-        assert.equal(spec.request, undefined, 'the legacy request wrapper is not part of the activation contract')
-        activations.push(spec)
-        return { childId: spec.childId }
-      },
-    },
-    systemPrompt: { getSectionOrder: () => 1, section: () => {} },
-    logger: {
-      info: (message) => logs.push(`info: ${message}`),
-      warn: (message) => logs.push(`warn: ${message}`),
-    },
-    effect (fn) {
-      fn()
-    },
-    on () {},
-    get (service) {
-      if (service === 'llm') return llm
-      if (service === 'webServer') return ctx.webServer
-      return undefined
-    },
-    // Cordis runs the callback once every named service is present.
-    inject (deps, callback) {
-      if (deps.every((dependency) => ctx.get(dependency) !== undefined)) callback(ctx)
-      return () => {}
-    },
-  }
-  ctx.webServer = withWebServer
-    ? {
-        register (route) {
-          routes.push(route)
-          return () => {}
-        },
-      }
-    : undefined
-  return ctx
-}
-
 const baseConfig = () => ({ models: [] })
 
 /** Drive one registered web route with a synthetic request/response pair. */
@@ -138,7 +70,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   const req = new Readable({ read () {} })
   req.method = method
   req.url = url
-  req.headers = { host }
+  req.headers = { host, 'content-type': 'application/json' }
   const chunks = []
   const res = {
     statusCode: 0,
@@ -198,7 +130,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   const dir = home('seed')
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
 
   const saved = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'config.json'), 'utf8'))
@@ -230,13 +162,13 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   home('discovery')
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, { models: [], blockBuiltinDelegation: false })
+  forge.createForge(ctx, { models: [], blockBuiltinDelegation: false })
   await tick()
   assert.equal(ctx.guards.length, 1, 'turning the block off leaves only the grant guard')
 
   const extra = makeCtx({ llm: fakeLlm })
   home('discovery-extra')
-  forge.apply(extra, { models: [], blockedTools: ['some_other_delegator'] })
+  forge.createForge(extra, { models: [], blockedTools: ['some_other_delegator'] })
   await tick()
   assert.match(extra.guards[0]({ name: 'some_other_delegator' }), /is not available in this deployment/u, 'extra names use the same guard')
   pass('the replaced surface is one switch plus optional extra names')
@@ -247,7 +179,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   home('seed')
   const emptyLlm = { listProviders: () => [], listModels: async () => [] }
   const ctx = makeCtx({ llm: emptyLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
 
   const saved = JSON.parse(readFileSync(join(process.env.DSH_HOME, 'subagent-forge', 'config.json'), 'utf8'))
@@ -265,7 +197,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   writeFileSync(file, text, 'utf8')
 
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
 
   assert.equal(readFileSync(file, 'utf8'), text, 'the saved file is untouched')
@@ -278,7 +210,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   const dir = home('bare')
   const ctx = makeCtx({})
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick(400)
 
   assert.equal(existsSync(join(dir, 'subagent-forge', 'config.json')), false, 'nothing is written without a catalog')
@@ -287,7 +219,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   await assert.rejects(
     () => spawn.execute(
       { description: 'x', model_id: 'polza/deepseek/x', can_delegate: true },
-      { agent: {}, signal: { throwIfAborted () {} } },
+      { agent: {}, signal: new AbortController().signal },
     ),
     /no models are allowed yet/u,
     'choosing a model without an allowlist fails with the guidance',
@@ -299,7 +231,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   home('bridge')
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
   assert.equal(ctx.routes.length, 1, 'the plugin registers one prefix route without a second row')
   const route = ctx.routes[0]
@@ -336,7 +268,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   home('headless')
   const ctx = makeCtx({ llm: fakeLlm, withWebServer: false })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
   assert.equal(ctx.routes.length, 0)
   assert.ok(ctx.registered.get('spawn_agent'), 'the delegation tools still mount')
@@ -347,7 +279,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   home('bridge-bare')
   const ctx = makeCtx({})
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
   const catalog = await call(ctx.routes[0], { url: '/subagent-forge/catalog' })
   assert.equal(catalog.status, 503)
@@ -359,7 +291,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   const dir = home('grant')
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
 
   const grantGuard = ctx.guards.at(-1)
@@ -367,14 +299,14 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   const children = join(dir, 'subagent-forge', 'children')
   mkdirSync(children, { recursive: true })
   const spec = join(children, 'child-plain.json')
-  writeFileSync(spec, JSON.stringify({ canDelegate: false }), 'utf8')
+  writeFileSync(spec, JSON.stringify({ canDelegate: false, systemPrompt: '' }), 'utf8')
 
   assert.match(grantGuard({ name: 'spawn_agent', agent: { id: 'child-plain' } }), /cannot delegate/u, 'a gated child is denied')
   assert.match(grantGuard({ name: 'workflow', agent: { id: 'child-plain' } }), /cannot delegate/u, 'workflow is denied too')
   assert.equal(grantGuard({ name: 'read', agent: { id: 'child-plain' } }), undefined, 'ordinary tools stay available')
   assert.equal(grantGuard({ name: 'spawn_agent', agent: { id: 'parent' } }), undefined, 'the parent is never gated')
 
-  writeFileSync(spec, JSON.stringify({ canDelegate: true }), 'utf8')
+  writeFileSync(spec, JSON.stringify({ canDelegate: true, systemPrompt: '' }), 'utf8')
   assert.equal(grantGuard({ name: 'spawn_agent', agent: { id: 'child-plain' } }), undefined, 'a granted child may delegate')
   pass('a child without the grant is blocked at execution time')
 }
@@ -388,7 +320,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
     listModels: async () => [{ id: 'late/model', name: 'Late model' }],
   }
   const ctx = makeCtx({ llm: lateLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick(100)
   assert.equal(existsSync(join(dir, 'subagent-forge', 'config.json')), false, 'nothing is written while the catalog is empty')
   await tick(900)
@@ -412,11 +344,11 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   const dir = home('models')
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
   const spawn = ctx.registered.get('spawn_agent')
   assert.match(spawn.description, /pass one of these `model_id` values verbatim/u, 'the description tells the model which value to pass')
-  const exec = { agent: {}, signal: { throwIfAborted () {} } }
+  const exec = { agent: {}, signal: new AbortController().signal }
 
   const viaId = await spawn.execute(
     { description: 'by id', prompt: 'p', can_delegate: false, model_id: 'polza/deepseek/x' },
@@ -438,7 +370,7 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
 {
   const dir = home('activation-contract')
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
   const parent = { id: 'parent-agent' }
   const signal = new AbortController().signal
@@ -458,7 +390,8 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   assert.deepEqual(spec.prompt, [{ type: 'text', text: 'task' }])
   assert.equal(spec.cwd, 'child-dir', 'cwd reaches the activation instead of being silently ignored')
   assert.deepEqual(spec.agentOptions, { provider: 'polza', model: 'deepseek/x', reasoningEffort: 'high' })
-  assert.equal(spec.signal, signal)
+  assert.ok(spec.signal instanceof AbortSignal)
+  assert.equal(spec.signal.aborted, signal.aborted, 'activation receives the caller/generation cancellation signal')
   assert.equal(spec.delivery, 'parent')
   const saved = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'children', `${spawned.subagentId}.json`), 'utf8'))
   assert.equal(saved.systemPrompt, 'persona')
@@ -497,11 +430,13 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   const text = JSON.stringify({ models: [] })
   writeFileSync(file, text, 'utf8')
   const ctx = makeCtx({ llm: fakeLlm })
-  forge.apply(ctx, baseConfig())
+  forge.createForge(ctx, baseConfig())
   await tick()
   assert.equal(readFileSync(file, 'utf8'), text)
   assert.match(ctx.registered.get('spawn_agent').description, /none configured yet/u)
   pass('a deliberately empty saved allowlist is not overwritten by discovery')
 }
 
-console.log(`\n${passed} checks passed`)
+console.log(`\n${passed} compatibility checks passed`)
+await runStorageTests()
+await runBackendTests()

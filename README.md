@@ -18,14 +18,14 @@ dsh plugin --profile <profile> add "github:<owner>/dsh-subagent-forge"
 dsh plugin --profile <profile> add /absolute/path/to/dsh-subagent-forge
 ```
 
-Requires DeepSeek Harness `>=0.2.2-rc.2` (`engines.dsh`). Only the new
-`startActivation` API is supported: `parent`, `prompt`, `cwd` and `agentOptions`
-are top-level activation fields. DSH `0.2.2-rc.1` and earlier used the nested
-`request` contract and are not supported; upgrade DSH before installing.
-There is no legacy fallback or retry with another API shape.
+Forge 1.4.1 requires DeepSeek Harness `>=0.3.0-rc.4` (`engines.dsh`):
+the allowlist editor now uses the Plugins page's `plugins.bundle.config` slot,
+not the old Settings tab. Keep a compatible pre-1.4.1 release if you still
+use an older DSH installation.
 
-The API contract was checked for DSH `0.2.2-rc.2` through `0.2.2-rc.5`;
-live spawn/fork smoke tests were run on `0.2.2-rc.5`.
+Only the new `startActivation` API is supported: `parent`, `prompt`, `cwd` and
+`agentOptions` are top-level activation fields. There is no legacy fallback or
+retry with another API shape.
 
 No build step: the package ships plain ESM and declares no runtime dependencies
 or peer dependencies.
@@ -116,9 +116,9 @@ memory use, token spend, and provider rate-limit pressure.
 
 ## Settings
 
-The page lives in **Settings → Built-in plugins → Subagent forge** (a tab in the
-Plugins settings section). It edits the model allowlist: one row per route with
-the `description` the agent reads when it chooses.
+Open **Plugins → Installed → Subagent forge**. The bundle detail page contains
+**Models agents may choose**: one row per route with the `description` the agent
+reads when it chooses.
 
 On the first start the allowlist is seeded from the providers the profile
 configures, so a fresh install can choose models immediately and never offers a
@@ -142,7 +142,7 @@ not silently replaced with a new catalog. A saved file always wins — including
 an empty list, which is honoured as-is: the tool then only inherits the parent route. Updating or
 reinstalling the package does not reset that file. If it still lists a removed
 provider, the routes come from the saved snapshot, not hardcoded defaults.
-Discovery adds current models; remove obsolete rows in Settings and save when
+Discovery adds current models; remove obsolete rows on the bundle page and save when
 replacing the old snapshot. The write path is:
 
 ```
@@ -223,6 +223,5 @@ the published package.
 - When upgrading from 1.3.x, restart DSH to clear restrictions and persona
   registrations that the old version left on already resident agents. The new
   lifecycle ownership cannot recover disposers lost by an older version.
-- Changing code of the installed package needs an application restart; the
-  settings page itself needs one page refresh after installation.
-- After installation the browser must be reloaded once to load the client half.
+- Follow DSH's installation result if it requests a restart. If a browser
+  still shows an old client after an applied update, refresh the page.

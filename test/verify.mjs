@@ -96,14 +96,16 @@ async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/
   pass('the plugin imports no Harness package')
 }
 
-// --- A2: installation metadata excludes the legacy activation API ---------
+// --- A2: the package targets the new Plugins page and activation API --------
 {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
-  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.2', 'the minimum DSH release must use top-level activation fields')
-  assert.match(readme, /Requires DeepSeek Harness `>=0\.2\.2-rc\.2`/u, 'README and installation gate agree')
+  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.4', 'require a DSH release validated against the new Plugins page')
+  assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-plugin-manager'))
+  assert.ok(!pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings'))
+  assert.match(readme, /requires DeepSeek Harness `>=0\.3\.0-rc\.4`/u, 'README and installation gate agree')
   assert.match(readme, /There is no legacy fallback/u, 'the new-API-only policy is explicit')
-  pass('manifest and README require DSH >=0.2.2-rc.2 and exclude the legacy API')
+  pass('manifest and README target the new Plugins page on DSH >=0.3.0-rc.4')
 }
 
 // --- A3: the bundle raises capacity without inserting another runtime -------

@@ -4,11 +4,12 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
+    const PACKAGE = 'dsh-subagent-forge'
+    const CONFIG_SLOT = 'plugins.bundle.config'
     const ENDPOINT = '/subagent-forge/config'
     const CATALOG = '/subagent-forge/catalog'
 
     const DICT_EN = {
-      tab: 'Subagent forge',
       title: 'Models agents may choose',
       hint: 'Each entry is a model_id written as provider/model; the agent passes that exact value. The description is what the agent reads when it picks a model. An empty list allows only the parent route.',
       route: 'Model ID',
@@ -18,7 +19,7 @@ window.__ModuleLoader__.load({
       add: 'Add model',
       discover: 'Add models from my providers',
       discovering: 'Reading providers…',
-      discovered: 'Added the models your providers advertise.',
+      discovered: 'Models added to the draft. Select Save to apply them.',
       noneNew: 'Every advertised model is already in the list.',
       discoverFailed: 'Could not read the provider catalog.',
       remove: 'Remove',
@@ -36,7 +37,6 @@ window.__ModuleLoader__.load({
     }
 
     const DICT_RU = {
-      tab: 'Кузница субагентов',
       title: 'Модели, доступные агентам',
       hint: 'Каждая запись — это model_id в виде provider/model; агент передаёт именно это значение. Описание — то, что агент читает при выборе модели. Пустой список разрешает только маршрут родителя.',
       route: 'ID модели',
@@ -46,7 +46,7 @@ window.__ModuleLoader__.load({
       add: 'Добавить модель',
       discover: 'Добавить модели из провайдеров',
       discovering: 'Читаем провайдеров…',
-      discovered: 'Добавлены модели, которые объявляют ваши провайдеры.',
+      discovered: 'Модели добавлены в черновик. Нажмите «Сохранить», чтобы применить изменения.',
       noneNew: 'Все объявленные модели уже в списке.',
       discoverFailed: 'Не удалось прочитать каталог провайдеров.',
       remove: 'Удалить',
@@ -91,7 +91,8 @@ window.__ModuleLoader__.load({
       },
       buttonPrimary: {
         padding: '6px 14px', fontSize: 12, cursor: 'pointer', fontWeight: 600,
-        color: '#fff', background: 'var(--dsw-alias-brand-primary)', border: 'none', borderRadius: 6,
+        color: 'var(--dsw-alias-label-primary-foreground)',
+        background: 'var(--dsw-alias-button-primary-fill)', border: 'none', borderRadius: 6,
       },
       ghost: {
         padding: '6px 10px', fontSize: 12, cursor: 'pointer',
@@ -272,10 +273,10 @@ window.__ModuleLoader__.load({
         }
       }
 
-      if (state.phase === 'loading') return h('div', { style: S.page }, h('p', { style: S.hint }, t('loading')))
+      if (state.phase === 'loading') return h('div', { style: S.page }, h('p', { role: 'status', style: S.hint }, t('loading')))
       if (state.phase === 'error') {
         return h('div', { style: S.page },
-          h('p', { style: S.error }, `${t('loadFailed')} ${state.error}`),
+          h('p', { role: 'alert', style: S.error }, `${t('loadFailed')} ${state.error}`),
           h('div', { style: S.row }, h('button', { type: 'button', style: S.button, onClick: load }, t('retry'))))
       }
 
@@ -328,22 +329,20 @@ window.__ModuleLoader__.load({
             disabled: !state.dirty || busy,
             onClick: save,
           }, saving ? t('saving') : t('save')),
-          state.error ? h('span', { style: S.error }, state.error) : null,
-          !state.error && state.message ? h('span', { style: S.status }, state.message) : null))
+          state.error ? h('span', { role: 'alert', style: S.error }, state.error) : null,
+          h('span', { role: 'status', style: S.status }, state.error ? '' : state.message)))
     }
 
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
-        ctx.locale.register('subagent-forge', 'en', DICT_EN)
-        ctx.locale.register('subagent-forge', 'ru', DICT_RU)
+        ctx.effect(() => ctx.locale.register('subagent-forge', 'en', DICT_EN))
+        ctx.effect(() => ctx.locale.register('subagent-forge', 'ru', DICT_RU))
         const t = ctx.locale.bind('subagent-forge')
-        ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({
-          name: 'settings.plugins.tab',
-          id: 'subagent-forge',
-          order: 40,
-          label: () => t('tab'),
-        }, () => h(Page, { t })))
+        ctx.slots.inject(CONFIG_SLOT, () => ctx.slots.register({
+          name: CONFIG_SLOT,
+          key: PACKAGE,
+        }, ({ view }) => view === 'page' ? h(Page, { t }) : null))
       },
     }
   },

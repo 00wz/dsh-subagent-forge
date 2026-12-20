@@ -1,6 +1,6 @@
 {
   "name": "dsh-subagent-forge",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "type": "module",
   "description": "Configurable subagents for DeepSeek Harness: a per-child system prompt, a model allowlist with descriptions, reasoning effort, and an explicit per-launch delegation grant.",
   "license": "MIT",
@@ -25,7 +25,7 @@
     "cordis"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.2"
+    "dsh": ">=0.3.0-rc.4"
   },
   "exports": {
     ".": "./index.js",
@@ -55,7 +55,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-settings"
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
       ]
     }
   }

@@ -14,6 +14,8 @@ const CLIENT = fileURLToPath(new URL('../client.js', import.meta.url))
 const SOURCE = readFileSync(CLIENT, 'utf8')
 const CONFIG = '/subagent-forge/config'
 const CATALOG = '/subagent-forge/catalog'
+const CONFIG_SLOT = 'plugins.bundle.config'
+const PACKAGE = 'dsh-subagent-forge'
 const copy = (value) => JSON.parse(JSON.stringify(value))
 const equalDeps = (a, b) => a !== undefined && b !== undefined && a.length === b.length && a.every((item, at) => Object.is(item, b[at]))
 const BASE = {
@@ -121,24 +123,43 @@ function createHarness () {
     assert.equal(id, 'react', 'browser module needs no extra dependency')
     return React
   })
+  const localeEffects = []
+  let mountSlot
+  let detachSlot
   plugin.apply({
+    effect (callback) { localeEffects.push(callback()) },
     locale: {
-      register (namespace, language, dictionary) { locales.set(`${namespace}/${language}`, dictionary) },
+      register (namespace, language, dictionary) {
+        const key = `${namespace}/${language}`
+        locales.set(key, dictionary)
+        return () => locales.delete(key)
+      },
       bind (namespace) { return (key) => locales.get(`${namespace}/en`)?.[key] ?? key },
     },
     slots: {
-      inject (name, callback) { assert.equal(name, 'settings.plugins.tab'); return callback() },
+      inject (name, callback) {
+        assert.equal(name, CONFIG_SLOT)
+        assert.equal(mountSlot, undefined, 'only one slot is injected')
+        mountSlot = callback
+      },
       register (metadata, callback) {
-        assert.equal(metadata.id, 'subagent-forge')
+        assert.equal(metadata.name, CONFIG_SLOT)
+        assert.equal(metadata.key, PACKAGE, 'form belongs to the Forge bundle detail')
+        assert.equal(metadata.id, undefined, 'a keyed slot must not be registered as a list entry')
         assert.equal(typeof callback, 'function')
         slot = callback
-        return () => {}
+        return () => { slot = undefined }
       },
     },
   })
+  assert.equal(slot, undefined, 'component waits for its owning slot')
+  assert.equal(requests.length, 0, 'loading the module does not query settings')
+  assert.equal(locales.get('subagent-forge/ru')?.save, 'Сохранить')
+  detachSlot = mountSlot()
   assert.equal(typeof slot, 'function', 'capture Page through the real slots callback')
-  page = slot()
-  assert.equal(typeof page.type, 'function', 'slot supplies the actual Page component')
+  assert.equal(slot({ view: 'summary' }), null, 'summary views never mount the settings form')
+  page = slot({ view: 'page' })
+  assert.equal(typeof page.type, 'function', 'the bundle detail gets the actual Page component')
 
   function render () {
     assert.equal(mounted, true, 'cannot render an unmounted component')
@@ -194,7 +215,14 @@ function createHarness () {
       for (const hook of hooks) if (hook.kind === 'effect') hook.cleanup = hook.setup()
       render()
     },
-    unmount () { mounted = false; cleanup() },
+    unmount () {
+      mounted = false
+      cleanup()
+      detachSlot()
+      assert.equal(slot, undefined, 'collapsing the owner releases the registration')
+      for (const dispose of localeEffects.reverse()) dispose()
+      assert.equal(locales.size, 0, 'unload releases both dictionaries')
+    },
   }
 }
 
@@ -275,7 +303,10 @@ await test('load runs through the real module/slot/component and exposes the con
   await settle(h)
   assert.deepEqual(copy(h.state.value), BASE)
   assert.equal(h.state.dirty, false)
-  assert.equal(h.button('Save').props.disabled, true)
+  const save = h.button('Save').props
+  assert.equal(save.disabled, true)
+  assert.equal(save.style.color, 'var(--dsw-alias-label-primary-foreground)')
+  assert.equal(save.style.background, 'var(--dsw-alias-button-primary-fill)')
   assert.equal(h.elements('input')[0].props.value, 'provider/base')
   assert.equal(h.elements('textarea')[0].props.value, 'Original description')
   h.unmount()
@@ -414,6 +445,7 @@ for (const [label, fail, expected] of saveFailures) {
     assert.equal(h.state.dirty, true)
     assert.deepEqual(copy(h.state.value), draft)
     assert.match(h.state.error, expected)
+    assert.equal(text(h.nodes.find(node => node.props?.role === 'alert')), h.state.error)
     assert.equal(h.state.message, '')
     assert.equal(h.button('Save').props.disabled, false, 'a failed save can be retried')
     assert.equal(h.requests.length, 2, 'a failure does not start GET polling')
@@ -451,7 +483,8 @@ await test('discover locks all controls, rejects captured duplicate operations, 
   assert.equal(h.state.phase, 'ready')
   assert.equal(h.state.dirty, true)
   assert.equal(h.state.error, '')
-  assert.match(h.state.message, /Added/u)
+  assert.match(h.state.message, /added to the draft.*Save/u)
+  assert.equal(text(h.nodes.find(node => node.props?.role === 'status')), h.state.message)
   assert.equal(h.requests.length, 2)
   const merged = copy(h.state.value)
   invokeCaptured(captured)

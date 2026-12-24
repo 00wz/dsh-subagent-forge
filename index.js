@@ -4,8 +4,10 @@ import { discoverModels } from './lib/models.js'
 import { mount, once, disposeAll } from './lib/registration.js'
 import { registerSettingsBridge } from './lib/http.js'
 
+import { createAgentState, registerState } from './lib/agent-state.js'
+
 export const name = 'subagent-forge'
-export const inject = ['tools', 'subagents', 'systemPrompt', 'agents']
+export const inject = ['tools', 'subagents', 'systemPrompt', 'agents', 'sessionData', 'sessions', 'credentials']
 export { discoverModels } from './lib/models.js'
 
 /**
@@ -15,8 +17,12 @@ export { discoverModels } from './lib/models.js'
  */
 export function createForge (ctx, baseConfig, options = {}) {
   const storage = options.storage ?? createStorage()
-  const saved = storage.readConfig()
-  let config = sanitize(saved ?? baseConfig)
+  // A deliberately empty configured allowlist means inherit-only. Config Editor
+  // owns saved settings; older snapshots are a fallback until the first edit.
+  const saved = baseConfig?.models === undefined ? storage.readConfig() : undefined
+  const autoDiscover = saved === undefined && baseConfig?.models === undefined
+  let config = sanitize(saved === undefined ? baseConfig : { ...baseConfig, ...saved })
+  const state = createAgentState(ctx, storage, options)
   let mounted
   let disposed = false
   let degraded = false
@@ -40,8 +46,9 @@ export function createForge (ctx, baseConfig, options = {}) {
         // The registry forbids duplicate same-layer names, so old must leave first.
         mounted.dispose()
         mounted = undefined
-        next = mount(ctx, candidate, storage)
-        storage.writeConfig(candidate) // atomic replacement, previous file survives failure
+        next = mount(ctx, candidate, state)
+        // Discovery refreshes this instance only; user writes go through the
+        // Host config editor and Loader remounts the plugin with the new list.
       } catch (error) {
         const failures = [error]
         if (error.code === 'FORGE_CLEANUP_FAILED') degraded = true
@@ -51,7 +58,7 @@ export function createForge (ctx, baseConfig, options = {}) {
             failures.push(cleanupError)
           }
         }
-        try { mounted = mount(ctx, previous, storage) } catch (rollbackError) {
+        try { mounted = mount(ctx, previous, state) } catch (rollbackError) {
           degraded = true
           failures.push(rollbackError)
         }
@@ -98,7 +105,9 @@ export function createForge (ctx, baseConfig, options = {}) {
       timer.unref?.()
       return
     }
-    instance.reconfigure({ ...config, models })
+    // Discovery no longer changes any tool schema. Update the shared catalog
+    // without canceling a launch that was admitted during provider startup.
+    config.models = sanitize({ ...config, models }).models
     ctx.logger?.info(`subagent-forge: seeded the model allowlist with ${models.length} route(s) advertised by the live providers`)
   }
 
@@ -110,12 +119,15 @@ export function createForge (ctx, baseConfig, options = {}) {
     // Arm owner cleanup before acquiring any effect. Cordis can now join an
     // asynchronous injected Fiber teardown even when later setup fails.
     ctx.effect(() => instance.dispose)
-    mounted = mount(ctx, config, storage)
+    mounted = mount(ctx, config, state)
     owned.push(once(registerSettingsBridge(ctx, instance)))
-    owned.push(once(ctx.on('agent/created', ({ agent }) => {
+    owned.push(once(ctx.on('agent/created', ({ agent, source }) => {
       requireActive()
-      // Throw on corrupted specs/setup failures: never silently start a child
-      // without its requested persona or delegation restriction.
+      const initializing = state.prepare(agent, source)
+      if (initializing) return initializing.then(() => {
+        requireActive()
+        mounted.syncAgent(agent)
+      })
       mounted.syncAgent(agent)
     })))
     owned.push(once(ctx.on('agent/disposed', ({ agent }) => mounted?.detachAgent(agent))))
@@ -134,13 +146,14 @@ export function createForge (ctx, baseConfig, options = {}) {
     }
     throw error
   }
-  if (saved === undefined && config.models.length === 0) {
+  if (autoDiscover && config.models.length === 0) {
     instance.ready = seed().catch(logSeedFailure)
   } else instance.ready = Promise.resolve()
   return instance
 }
 
 /** Cordis owns the instance cleanup through ctx.effect; apply returns no object. */
-export function apply (ctx, baseConfig) {
-  createForge(ctx, baseConfig)
+export async function apply (ctx, baseConfig) {
+  const options = await registerState(ctx)
+  createForge(ctx, baseConfig, options)
 }

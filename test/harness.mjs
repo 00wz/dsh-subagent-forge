@@ -32,8 +32,31 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
   const agents = []
   const listeners = new Map()
   const builtins = new Set(['subagent', 'subagent_fork', 'list_subagent_models', 'workflow', 'read', 'some_other_delegator'])
+  const records = new Map()
   const ctx = {
     registered, guards, restrictions, routes, logs, activations, liveAgents: agents,
+    fiber: { entry: { id: 'subagent-forge' } },
+    configEditor: {
+      async edit (entry, change) {
+        if (entry !== ctx.fiber.entry) throw Error('incorrect config owner')
+        ctx.edited = change(ctx.edited ?? {})
+        return ctx.edited
+      },
+    },
+    credentials: {
+      readRecord: async key => records.get(key),
+      async modifyRecord (key, change) {
+        const next = await change(records.get(key))
+        if (next !== undefined && !records.has(key)) records.set(key, next)
+      },
+    },
+    sessions: { async flush (session) { ctx.fail('flush', session) } },
+    sessionData: {
+      register: async def => ({ stateOf: session => session.events.reduce(def.apply, def.init(session.header, session.cut)) }),
+    },
+    async announce (agent, source) {
+      for (const listener of [...listeners.get('agent/created') ?? []]) await listener({ agent, source })
+    },
     fail: () => {},
     tools: {
       register (tool) {
@@ -53,11 +76,24 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
     },
     agents: { list: () => [...agents] },
     subagents: {
+      getProvider: name => ({ continuable: true, inheritsParentContext: name === 'fork' }),
       async startActivation (spec) {
         ctx.fail('activation', spec)
         if (spec.parent === undefined || !Array.isArray(spec.prompt) || spec.request !== undefined) throw new Error('activation requires flat DSH rc2+ fields')
+        const name = spec.parent.path ? `${spec.parent.path}/${spec.name}` : spec.name
+        if (agents.some(a => a.path === name)) throw Error('DUPLICATE_AGENT_NAME')
+        const agent = ctx.makeAgent(spec.childId, { announce: false })
+        agent.path = name
+        agent.session.header.parentSession = spec.parent.id
+        if (spec.provider === 'fork') {
+          agent.session.events = structuredClone(spec.parent.session?.events ?? [])
+          agent.session.cut = agent.session.events.length
+        }
+        agent.append('subagent/descriptor', { mode: 'continuable', provider: spec.provider, label: spec.label })
+        try { await ctx.announce(agent, 'startup') } catch (error) { agent.dispose(); throw error }
+        agent.append('turn/start', { turn: 1 })
         activations.push(spec)
-        return { childId: spec.childId }
+        return { childId: spec.childId, name, dispose: agent.dispose }
       },
     },
     systemPrompt: { getSectionOrder: () => 1 },
@@ -71,6 +107,7 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
     },
     emit (name, payload) { for (const listener of [...listeners.get(name) ?? []]) listener(payload) },
     get (service) {
+      if (service === 'configEditor') return ctx.configEditor
       if (service === 'llm') return llm
       if (service === 'webServer') return ctx.webServer
       return undefined
@@ -84,13 +121,16 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
       return { dispose }
     },
     dispose: () => root.dispose(),
-    makeAgent (id, { announce = true, presetPersona } = {}) {
+    makeAgent (id, { announce = true, presetPersona, origin = 'subagent', session } = {}) {
       const own = owner()
       const masks = []
       const sections = new Map()
       if (presetPersona !== undefined) sections.set('deployment:persona-prefix', { text: presetPersona })
       const agent = {
         id, masks, sections,
+        session: session ?? { header: { id, origin, createdAt: Date.now() }, events: [], cut: 0 },
+        append (type, data) { this.session.events.push({ type, data, seq: this.session.events.length, time: Date.now() }) },
+        inject (msg) { this.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [msg] }) },
         ctx: {
           effect: setup => own.effect(setup),
           tools: {

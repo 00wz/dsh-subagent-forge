@@ -31,7 +31,7 @@ export async function runCordisTests (Context) {
       try {
         await plugin
         await new Promise(resolve => setImmediate(resolve))
-        assert.equal(fixture.registered.size, 2)
+        assert.equal(fixture.registered.size, 3)
         assert.equal(fixture.routes.length, webAvailable ? 1 : 0)
         if (ownerOnly) await plugin.dispose()
         else {

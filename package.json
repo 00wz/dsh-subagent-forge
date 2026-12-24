@@ -1,13 +1,13 @@
 {
   "name": "dsh-subagent-forge",
-  "version": "1.4.1",
+  "version": "2.0.0",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "description": "Configurable subagents for DeepSeek Harness: a per-child system prompt, a model allowlist with descriptions, reasoning effort, and an explicit per-launch delegation grant.",
   "license": "MIT",
-  "scripts": {
-    "check": "node scripts/check-encoding.mjs",
-    "test": "node test/verify.mjs && node test/client.mjs"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/00wz/dsh-subagent-forge.git"
@@ -42,6 +42,7 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "icon": "./icon.svg",
@@ -58,5 +59,10 @@
         "@deepseek-ai/dsh-client-ui-plugin-manager"
       ]
     }
+  },
+  "scripts": {
+    "check": "node scripts/check-encoding.mjs",
+    "test": "node test/verify.mjs && node --test test/tools-v2.mjs && node test/client.mjs && node test/settings-v2.mjs && npm run check",
+    "test:runtime": "node test/runtime-v2.mjs"
   }
 }

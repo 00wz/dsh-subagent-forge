@@ -1,444 +1,165 @@
-/**
- * Behaviour tests for dsh-subagent-forge.
- *
- * Loads the shipped `index.js` with a synthetic context and synthetic HTTP
- * requests; no staging, no peer stubs.
- */
+// Run entirely under temporary homes. Real DSH integration is in runtime-v2.mjs.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { Readable } from 'node:stream'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { makeCtx } from './harness.mjs'
 import { runStorageTests } from './storage.mjs'
 import { runBackendTests } from './backend.mjs'
+import { createForge } from '../index.js'
+import { createStorage } from '../lib/storage.js'
+import { registerState } from '../lib/agent-state.js'
 
-const HERE = dirname(fileURLToPath(import.meta.url))
-const ROOT = dirname(HERE)
-
-const stage = mkdtempSync(join(tmpdir(), 'dsh-subagent-forge-'))
-process.on('exit', () => rmSync(stage, { recursive: true, force: true }))
-process.env.DSH_HOME = stage
-
-const forge = await import(pathToFileURL(join(ROOT, 'index.js')).href)
-
-const EXPECTED = [
-  { route: 'polza/deepseek/x', description: 'fast' },
-  { route: 'polza/z-ai/glm', description: 'text only · 256k context · 64k output' },
-  { route: 'local/llama', description: 'text only' },
-]
-
-const fakeLlm = {
-  listProviders: () => [{ id: 'polza', name: 'Polza' }, { id: 'local', name: 'Local' }],
-  listModels: async (id) => {
-    if (id === 'polza') {
-      return [
-        { id: 'deepseek/x', name: 'DeepSeek X', description: 'fast' },
-        { id: 'z-ai/glm', name: 'GLM 5' },
-      ]
-    }
-    if (id === 'local') return [{ id: 'llama' }]
-    throw new Error(`unknown provider ${id}`)
-  },
-  resolveCallConfig: async () => ({}),
-  resolveModelInfo: async (provider, model) => {
-    if (provider === 'polza' && model === 'z-ai/glm') return { contextWindow: 262144, maxTokens: 65536 }
-    throw new Error(`no model info for ${provider}/${model}`)
-  },
+const pkg = dirname(dirname(fileURLToPath(import.meta.url)))
+const tmp = realpathSync(tmpdir())
+const dir = mkdtempSync(join(tmp, 'dsh-forge-v2-'))
+const routes = [{ route: 'local/a', description: 'fast' }]
+const testLlm = {
+  listProviders: () => [{ id: 'local' }],
+  listModels: async () => [{ id: 'a', description: 'fast' }],
+  resolveModelInfo: async () => ({}), resolveCallConfig: async () => {},
 }
-
-const tick = (ms = 100) => new Promise((done) => setTimeout(done, ms))
-let passed = 0
-const pass = (label) => {
-  passed += 1
-  console.log(`PASS ${label}`)
-}
-
-/** One scenario's own $DSH_HOME. */
-function home (name) {
-  const dir = join(stage, name)
-  mkdirSync(dir, { recursive: true })
-  process.env.DSH_HOME = dir
-  return dir
-}
-
-const baseConfig = () => ({ models: [] })
-
-/** Drive one registered web route with a synthetic request/response pair. */
-async function call (route, { host = '127.0.0.1:52856', method = 'GET', url = '/subagent-forge/config', body } = {}) {
-  const req = new Readable({ read () {} })
-  req.method = method
-  req.url = url
-  req.headers = { host, 'content-type': 'application/json' }
-  const chunks = []
-  const res = {
-    statusCode: 0,
-    writeHead (status) {
-      this.statusCode = status
-    },
-    end (text) {
-      chunks.push(text ?? '')
-    },
+const signal = new AbortController().signal
+let checks = 0
+async function check (title, run) {
+  const ctx = makeCtx({ llm: testLlm })
+  const storage = createStorage({ home: join(dir, `fixture-${checks}`) })
+  async function boot (config = { models: routes }) {
+    return createForge(ctx, config, { storage, ...await registerState(ctx) })
   }
-  const pending = route.handler(req, res)
-  if (body !== undefined) req.push(JSON.stringify(body))
-  req.push(null)
-  await pending
-  return { status: res.statusCode, body: chunks.length === 0 ? null : JSON.parse(chunks.join('')) }
+  try { await run({ ctx, storage, boot }); console.log(`PASS Forge 2: ${title}`); checks++ } finally { ctx.dispose() }
 }
-
-// --- A: the shipped module imports no Harness package -----------------------
-{
-  const source = readFileSync(join(ROOT, 'index.js'), 'utf8')
-  assert.doesNotMatch(source, /from\s+['"]@deepseek-ai\//u, 'no @deepseek-ai import can be resolved from a profile install')
-  assert.doesNotMatch(source, /\bdefineTool\s*\(\s*\{/u, 'tools are registered as plain registry-ready objects')
-  pass('the plugin imports no Harness package')
-}
-
-// --- A2: the package targets the new Plugins page and activation API --------
-{
-  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
-  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.4', 'require a DSH release validated against the new Plugins page')
-  assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-plugin-manager'))
-  assert.ok(!pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings'))
-  assert.match(readme, /requires DeepSeek Harness `>=0\.3\.0-rc\.4`/u, 'README and installation gate agree')
-  assert.match(readme, /There is no legacy fallback/u, 'the new-API-only policy is explicit')
-  pass('manifest and README target the new Plugins page on DSH >=0.3.0-rc.4')
-}
-
-// --- A3: the bundle raises capacity without inserting another runtime -------
-{
-  const patch = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8').replace(/\r\n/gu, '\n')
-  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
-  const operations = patch.split(/(?=^- )/mu).filter((part) => part.startsWith('- '))
-  assert.equal(operations.length, 2, 'one Host override and one Forge insert')
-  assert.equal(operations[0].trim(), [
-    '- id: subagent',
-    "  name: '@deepseek-ai/dsh-subagent'",
-    '  config:',
-    '    maxActiveSubagents: 64',
-    '    maxDepth: 1',
-  ].join('\n'), 'target the existing runtime and retain the default depth')
-  assert.match(operations[1], /^- insert:\n    - id: subagent-forge\n/u)
-  assert.doesNotMatch(operations[1], /@deepseek-ai\/dsh-subagent/u, 'do not insert a second runtime')
-  assert.match(readme, /Saved user settings and higher-priority profile patches still win/u)
-  assert.match(readme, /ACTIVATION_LIMIT_REACHED/u, 'document the finite capacity and recovery')
-  pass('bundle sets shared capacity to 64, preserves depth, and documents user precedence')
-}
-
-// --- B: first start seeds the allowlist from the live providers -------------
-{
-  const dir = home('seed')
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-
-  const saved = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'config.json'), 'utf8'))
-  assert.deepEqual(saved.models, EXPECTED, 'the seeded allowlist matches the live catalog')
-
-  const spawn = ctx.registered.get('spawn_agent')
-  const fork = ctx.registered.get('fork_agent')
-  assert.ok(spawn, 'spawn_agent is registered')
-  assert.ok(fork, 'fork_agent is registered')
-  assert.equal(spawn.parameters.type, 'object', 'parameters are JSON Schema')
-  assert.deepEqual(spawn.parameters.required, ['description', 'can_delegate'], 'required parameters are a JSON Schema list')
-  assert.ok(spawn.parameters.properties.system_prompt, 'spawn_agent takes a system prompt')
-  assert.equal(fork.parameters.properties.system_prompt, undefined, 'fork_agent takes no system prompt')
-  assert.match(spawn.description, /Allowed models/u, 'the allowlist reaches the model')
-  assert.match(spawn.description, /- model_id: polza\/deepseek\/x\n  description: fast/u, 'the route and its description reach the model')
-  assert.ok(spawn.parameters.properties.model_id, 'the schema names the catalog id explicitly')
-  assert.match(spawn.parameters.properties.model.description, /Deprecated alias/u, '`model` stays as a deprecated alias')
-  assert.doesNotMatch(spawn.description, /none configured yet/u)
-  assert.match(fork.description, /polza\/z-ai\/glm/u)
-  assert.equal(ctx.guards.length, 2, 'the built-in block and the grant guard are installed')
-  const block = ctx.guards[0]
-  assert.match(block({ name: 'list_subagent_models' }), /is not available in this deployment/u, 'the built-in discovery tool is blocked')
-  assert.match(block({ name: 'subagent_fork' }), /is not available in this deployment/u, 'the built-in fork tool is blocked')
-  assert.equal(block({ name: 'read' }), undefined, 'ordinary tools pass the block guard')
-  pass('first start seeds the allowlist from the live providers')
-}
-
-// --- B1b: one switch covers the whole replaced surface ---------------------
-{
-  home('discovery')
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, { models: [], blockBuiltinDelegation: false })
-  await tick()
-  assert.equal(ctx.guards.length, 1, 'turning the block off leaves only the grant guard')
-
-  const extra = makeCtx({ llm: fakeLlm })
-  home('discovery-extra')
-  forge.createForge(extra, { models: [], blockedTools: ['some_other_delegator'] })
-  await tick()
-  assert.match(extra.guards[0]({ name: 'some_other_delegator' }), /is not available in this deployment/u, 'extra names use the same guard')
-  pass('the replaced surface is one switch plus optional extra names')
-}
-
-// --- B2: the seeded file survives a restart and is not overwritten ----------
-{
-  home('seed')
-  const emptyLlm = { listProviders: () => [], listModels: async () => [] }
-  const ctx = makeCtx({ llm: emptyLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-
-  const saved = JSON.parse(readFileSync(join(process.env.DSH_HOME, 'subagent-forge', 'config.json'), 'utf8'))
-  assert.deepEqual(saved.models, EXPECTED, 'the saved allowlist is reused as-is')
-  assert.match(ctx.registered.get('spawn_agent').description, /polza\/deepseek\/x/u)
-  pass('a saved allowlist wins on the next start')
-}
-
-// --- C: a user-saved allowlist is never replaced by seeding -----------------
-{
-  const dir = home('saved')
-  mkdirSync(join(dir, 'subagent-forge'), { recursive: true })
-  const file = join(dir, 'subagent-forge', 'config.json')
-  const text = JSON.stringify({ models: [{ route: 'polza/only', description: 'saved' }] }, null, 2)
-  writeFileSync(file, text, 'utf8')
-
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-
-  assert.equal(readFileSync(file, 'utf8'), text, 'the saved file is untouched')
-  assert.match(ctx.registered.get('spawn_agent').description, /- model_id: polza\/only\n  description: saved/u)
-  assert.doesNotMatch(ctx.registered.get('spawn_agent').description, /polza\/deepseek\/x/u)
-  pass('a saved configuration is not overwritten')
-}
-
-// --- D: no LLM service leaves an inherit-only tool -------------------------
-{
-  const dir = home('bare')
-  const ctx = makeCtx({})
-  forge.createForge(ctx, baseConfig())
-  await tick(400)
-
-  assert.equal(existsSync(join(dir, 'subagent-forge', 'config.json')), false, 'nothing is written without a catalog')
-  const spawn = ctx.registered.get('spawn_agent')
-  assert.match(spawn.description, /none configured yet/u)
-  await assert.rejects(
-    () => spawn.execute(
-      { description: 'x', model_id: 'polza/deepseek/x', can_delegate: true },
-      { agent: {}, signal: new AbortController().signal },
-    ),
-    /no models are allowed yet/u,
-    'choosing a model without an allowlist fails with the guidance',
-  )
-  pass('without providers the allowlist stays empty and the tool explains itself')
-}
-
-// --- E: one row serves both the settings config and the catalog ------------
-{
-  home('bridge')
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-  assert.equal(ctx.routes.length, 1, 'the plugin registers one prefix route without a second row')
-  const route = ctx.routes[0]
-
-  const catalog = await call(route, { url: '/subagent-forge/catalog' })
-  assert.equal(catalog.status, 200)
-  assert.deepEqual(catalog.body.value.models, EXPECTED)
-
-  const forbidden = await call(route, { url: '/subagent-forge/catalog', host: 'evil.example' })
-  assert.equal(forbidden.status, 403, 'a non-loopback Host header is rejected')
-
-  const posted = await call(route, {
-    method: 'POST',
-    body: {
-      value: {
-        models: [
-          { route: '  ', description: 'blank row' },
-          { route: ' polza/deepseek/x ', description: 'edited' },
-          { route: 'polza/deepseek/x', description: 'duplicate' },
-        ],
-      },
-    },
+const launch = (ctx, agent, name, extra = {}) => ctx.registered.get('spawn_agent').execute({ name, can_delegate: false, system_prompt: 'Review {{literal}}', ...extra }, { agent, signal })
+const source = event => event.type === 'agent/inbox/spliced' && event.data.inserted[0]?.source.kind === 'subagent-forge/init'
+const init = agent => agent.session.events.slice(agent.session.cut).find(source).data.inserted[0].source
+const root = ctx => ctx.makeAgent('root', { origin: 'root' })
+try {
+  await check('package, client registration, capacity and dependency-free Host', () => {
+    const read = name => readFileSync(join(pkg, name), 'utf8')
+    const meta = JSON.parse(read('package.json'))
+    assert.match(meta.version, /^2\.\d+\.\d+$/u)
+    assert.notEqual(meta.private, true)
+    assert.ok(read('CHANGELOG.md').split('\n').includes(`## ${meta.version}`))
+    assert.equal(meta.name, read('client.js').split('__ModuleLoader__.load(')[1].match(/\bid:\s*'([^']+)'/u)[1])
+    assert.match(read('cordis.patch.yml'), /maxActiveSubagents: 64/u)
+    assert.doesNotMatch(read('index.js'), /from\s+['"]@deepseek-ai\//u)
   })
-  assert.equal(posted.status, 200)
-  assert.deepEqual(posted.body.value.models, [{ route: 'polza/deepseek/x', description: 'edited' }], 'blank and duplicate rows are dropped')
-
-  const readBack = await call(route, { url: '/subagent-forge/config' })
-  assert.deepEqual(readBack.body.value.models, [{ route: 'polza/deepseek/x', description: 'edited' }], 'the normalized value is persisted')
-  assert.match(ctx.registered.get('spawn_agent').description, /- model_id: polza\/deepseek\/x\n  description: edited/u, 'the live tool follows the saved value')
-  pass('one row serves /config and /catalog')
+  await check('same-profile copy under new IDs, no sidecar or duplicate notification', async ({ ctx, boot, storage }) => {
+    const app = await boot()
+    const lead = root(ctx)
+    const result = await launch(ctx, lead, 'reviewer', { cwd: 'review', model_id: 'local/a', reasoning_effort: 'high' })
+    assert.deepEqual(result, { kind: 'activation', name: 'reviewer' })
+    const request = ctx.activations[0]
+    assert.equal(request.name, request.label)
+    assert.equal(request.cwd, 'review')
+    assert.deepEqual(request.agentOptions, { provider: 'local', model: 'a', reasoningEffort: 'high' })
+    const original = ctx.liveAgents.at(-1)
+    const clone = structuredClone(original.session)
+    clone.header.id = 'new-child'
+    clone.header.parentSession = 'new-root'
+    assert.equal(init(original).canDelegate, false)
+    assert.ok(!JSON.stringify(clone.events).includes(request.childId))
+    assert.equal(existsSync(storage.root), false)
+    original.dispose()
+    await app.dispose()
+    await boot()
+    const copy = ctx.makeAgent('new-child', { session: clone })
+    const persona = copy.sections.get('deployment:persona-prefix')
+    assert.equal(persona.text, 'Review {{literal}}')
+    assert.equal(persona.interpolate, false)
+    assert.equal(clone.events.filter(source).length, 1)
+    assert.ok(copy.masks.some(mask => mask.deny.includes('list_forge_models')))
+    await assert.rejects(launch(ctx, copy, 'forbidden'), /cannot delegate/)
+    assert.equal(ctx.activations.length, 1)
+  })
+  await check('nested fork preserves parent role but applies only its own grant', async ({ ctx, boot }) => {
+    await boot()
+    await launch(ctx, root(ctx), 'editor', { can_delegate: true })
+    const editor = ctx.liveAgents.at(-1)
+    const result = await ctx.registered.get('fork_agent').execute({ name: 'checker', can_delegate: false }, { agent: editor, signal })
+    assert.equal(result.name, 'editor/checker')
+    const child = ctx.liveAgents.at(-1)
+    assert.equal(child.session.events.filter(source).length, 2)
+    assert.equal(init(child).systemPrompt, init(editor).systemPrompt)
+    assert.equal(init(child).canDelegate, false)
+    assert.equal(init(editor).canDelegate, true)
+    assert.equal(child.sections.get('deployment:persona-prefix').text, 'Review {{literal}}')
+    assert.match(ctx.guards.at(-1)({ agent: child, name: 'workflow' }), /cannot delegate/)
+    assert.equal(ctx.guards.at(-1)({ agent: editor, name: 'workflow' }), undefined)
+    await assert.rejects(launch(ctx, editor, 'checker'), /DUPLICATE_AGENT_NAME/)
+    const other = structuredClone(child.session)
+    other.header.origin = 'root'
+    const independent = ctx.makeAgent('independent', { session: other })
+    assert.equal(independent.sections.size, 0, 'a normal fork does not claim another child’s assignment')
+  })
+  await check('missing credential, altered roles or grants and late insertion fail closed', async ({ ctx, boot, storage }) => {
+    await boot()
+    await launch(ctx, root(ctx), 'leaf')
+    const original = ctx.liveAgents.at(-1)
+    const foreign = makeCtx()
+    try {
+      createForge(foreign, { models: [] }, { storage, ...await registerState(foreign) })
+      assert.throws(() => foreign.makeAgent('other', { session: structuredClone(original.session) }), /untrusted/)
+    } finally { foreign.dispose() }
+    for (const patch of [{ systemPrompt: 'changed' }, { canDelegate: true }, { version: 123 }, { mac: null }]) {
+      const clone = structuredClone(original.session)
+      Object.assign(init({ session: clone }), patch)
+      assert.throws(() => ctx.makeAgent('invalid', { session: clone }), /untrusted|unsupported/)
+    }
+    const extra = structuredClone(original.session)
+    const duplicate = structuredClone(extra.events.find(source))
+    duplicate.seq = extra.events.length
+    extra.events.push(duplicate)
+    assert.equal(ctx.makeAgent('retry', { session: extra }).sections.size, 1, 'same message can return after interrupted delivery')
+    duplicate.data.inserted[0].id = 'unrelated'
+    assert.throws(() => ctx.makeAgent('conflict', { session: extra }), /conflicting/)
+    const late = structuredClone(original.session)
+    late.events.push({ ...late.events.splice(1, 1)[0], seq: 3 })
+    assert.throws(() => ctx.makeAgent('late', { session: late }), /late/)
+  })
+  await check('concurrent launches keep role and grant private to the assigned child', async ({ ctx, boot }) => {
+    await boot()
+    const lead = root(ctx)
+    const calls = Array.from({ length: 10 }, (_, i) => launch(ctx, lead, 'worker-' + i, { can_delegate: i % 2 === 0, system_prompt: `role-${i}` }))
+    await Promise.all(calls)
+    for (const agent of ctx.liveAgents.slice(1)) {
+      const i = Number(agent.path.split('-')[1])
+      assert.equal(init(agent).systemPrompt, `role-${i}`)
+      assert.equal(init(agent).canDelegate, i % 2 === 0)
+    }
+  })
+  await check('legacy model list, explicit empty override, no hidden configuration writes', async ({ ctx, boot, storage }) => {
+    storage.writeConfig({ models: [{ route: 'legacy/only', description: 'legacy' }] })
+    const first = await boot({})
+    assert.equal(first.currentConfig().models[0].route, 'legacy/only')
+    await first.dispose()
+    const next = await boot({ models: [] })
+    await next.ready
+    assert.deepEqual(next.currentConfig().models, [])
+    assert.equal(storage.readConfig().models[0].route, 'legacy/only')
+    assert.match(await ctx.registered.get('list_forge_models').execute({}, { signal }), /inherit/)
+  })
+  await check('unsaved first discovery is in memory and updates cannot be overwritten by late discovery', async ({ ctx, storage, boot }) => {
+    const app = await boot({})
+    await app.ready
+    assert.deepEqual(app.currentConfig().models, routes)
+    assert.equal(existsSync(storage.root), false)
+    await app.dispose()
+    let release
+    const other = makeCtx({ llm: { ...testLlm, listModels: () => new Promise(resolve => { release = resolve }) } })
+    const late = createForge(other, {}, { storage, ...await registerState(other) })
+    late.reconfigure({ models: [] })
+    release([{ id: 'new' }])
+    await late.ready
+    assert.deepEqual(late.currentConfig().models, [])
+    other.dispose()
+  })
+  console.log(`${checks} Forge 2 checks passed`)
+  await runStorageTests()
+  await runBackendTests()
+} finally {
+  assert.equal(dirname(resolve(dir)), tmp)
+  assert.equal(realpathSync(dir), dir)
+  rmSync(dir, { recursive: true, force: true })
 }
-
-// --- F: a headless composition without a web server still mounts -----------
-{
-  home('headless')
-  const ctx = makeCtx({ llm: fakeLlm, withWebServer: false })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-  assert.equal(ctx.routes.length, 0)
-  assert.ok(ctx.registered.get('spawn_agent'), 'the delegation tools still mount')
-  pass('a profile without a web server still gets the tools')
-}
-
-// --- G: the bridge reports a missing LLM service ---------------------------
-{
-  home('bridge-bare')
-  const ctx = makeCtx({})
-  forge.createForge(ctx, baseConfig())
-  await tick()
-  const catalog = await call(ctx.routes[0], { url: '/subagent-forge/catalog' })
-  assert.equal(catalog.status, 503)
-  assert.match(catalog.body.error, /llm/u)
-  pass('the catalog route degrades to 503 without the llm service')
-}
-
-// --- G2: a child without the grant cannot delegate ------------------------
-{
-  const dir = home('grant')
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-
-  const grantGuard = ctx.guards.at(-1)
-  assert.equal(typeof grantGuard, 'function', 'the grant guard is installed')
-  const children = join(dir, 'subagent-forge', 'children')
-  mkdirSync(children, { recursive: true })
-  const spec = join(children, 'child-plain.json')
-  writeFileSync(spec, JSON.stringify({ canDelegate: false, systemPrompt: '' }), 'utf8')
-
-  assert.match(grantGuard({ name: 'spawn_agent', agent: { id: 'child-plain' } }), /cannot delegate/u, 'a gated child is denied')
-  assert.match(grantGuard({ name: 'workflow', agent: { id: 'child-plain' } }), /cannot delegate/u, 'workflow is denied too')
-  assert.equal(grantGuard({ name: 'read', agent: { id: 'child-plain' } }), undefined, 'ordinary tools stay available')
-  assert.equal(grantGuard({ name: 'spawn_agent', agent: { id: 'parent' } }), undefined, 'the parent is never gated')
-
-  writeFileSync(spec, JSON.stringify({ canDelegate: true, systemPrompt: '' }), 'utf8')
-  assert.equal(grantGuard({ name: 'spawn_agent', agent: { id: 'child-plain' } }), undefined, 'a granted child may delegate')
-  pass('a child without the grant is blocked at execution time')
-}
-
-// --- G3: first start waits for providers that register late ---------------
-{
-  const dir = home('late')
-  const started = Date.now()
-  const lateLlm = {
-    listProviders: () => Date.now() - started > 400 ? [{ id: 'polza', name: 'Polza' }] : [],
-    listModels: async () => [{ id: 'late/model', name: 'Late model' }],
-  }
-  const ctx = makeCtx({ llm: lateLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick(100)
-  assert.equal(existsSync(join(dir, 'subagent-forge', 'config.json')), false, 'nothing is written while the catalog is empty')
-  await tick(900)
-  const saved = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'config.json'), 'utf8'))
-  assert.deepEqual(saved.models, [{ route: 'polza/late/model', description: 'text only' }], 'the retry seeds once providers appear, with the facts it can prove')
-  pass('first start retries until providers advertise models')
-}
-
-// --- H: the client bundle registers under the package name ----------------
-{
-  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  const client = readFileSync(join(ROOT, 'client.js'), 'utf8')
-  const start = client.indexOf('__ModuleLoader__.load(')
-  assert.ok(start >= 0, 'the client bundle uses the module loader')
-  const moduleId = client.slice(start).match(/\bid:\s*'([^']+)'/u)?.[1]
-  assert.equal(moduleId, pkg.name, 'the Host lists the bundle by package name, so the registration id must match it')
-  pass('the client bundle registers under the package name')
-}
-
-// --- G4: `model_id` selects a route; `model` still works as an alias ------
-{
-  const dir = home('models')
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-  const spawn = ctx.registered.get('spawn_agent')
-  assert.match(spawn.description, /pass one of these `model_id` values verbatim/u, 'the description tells the model which value to pass')
-  const exec = { agent: {}, signal: new AbortController().signal }
-
-  const viaId = await spawn.execute(
-    { description: 'by id', prompt: 'p', can_delegate: false, model_id: 'polza/deepseek/x' },
-    exec,
-  )
-  const idSpec = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'children', `${viaId.subagentId}.json`), 'utf8'))
-  assert.equal(idSpec.model, 'polza/deepseek/x', '`model_id` reaches the child spec')
-
-  const viaAlias = await spawn.execute(
-    { description: 'by alias', prompt: 'p', can_delegate: false, model: 'polza/z-ai/glm' },
-    exec,
-  )
-  const aliasSpec = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'children', `${viaAlias.subagentId}.json`), 'utf8'))
-  assert.equal(aliasSpec.model, 'polza/z-ai/glm', 'the legacy `model` alias still selects a route')
-  pass('model_id selects the route and model remains a working alias')
-}
-
-// --- I: launch payload follows the real DSH activation contract ------------
-{
-  const dir = home('activation-contract')
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-  const parent = { id: 'parent-agent' }
-  const signal = new AbortController().signal
-  const exec = { agent: parent, signal }
-  const spawn = ctx.registered.get('spawn_agent')
-  const fork = ctx.registered.get('fork_agent')
-
-  const spawned = await spawn.execute({
-    description: 'explicit spawn', prompt: 'task', system_prompt: 'persona',
-    can_delegate: false, cwd: 'child-dir', model_id: 'polza/deepseek/x', reasoning_effort: 'high',
-  }, exec)
-  const spec = ctx.activations.at(-1)
-  assert.equal(spec.parent, parent, 'the calling Agent is passed directly')
-  assert.equal(spec.provider, 'spawn')
-  assert.equal(spec.childId, spawned.subagentId)
-  assert.equal(spec.label, 'explicit spawn')
-  assert.deepEqual(spec.prompt, [{ type: 'text', text: 'task' }])
-  assert.equal(spec.cwd, 'child-dir', 'cwd reaches the activation instead of being silently ignored')
-  assert.deepEqual(spec.agentOptions, { provider: 'polza', model: 'deepseek/x', reasoningEffort: 'high' })
-  assert.ok(spec.signal instanceof AbortSignal)
-  assert.equal(spec.signal.aborted, signal.aborted, 'activation receives the caller/generation cancellation signal')
-  assert.equal(spec.delivery, 'parent')
-  const saved = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'children', `${spawned.subagentId}.json`), 'utf8'))
-  assert.equal(saved.systemPrompt, 'persona')
-  assert.equal(saved.canDelegate, false)
-
-  await fork.execute({ description: 'inherited fork', can_delegate: true }, exec)
-  const forked = ctx.activations.at(-1)
-  assert.equal(forked.provider, 'fork')
-  assert.equal(forked.parent, parent)
-  assert.deepEqual(forked.prompt, [{ type: 'text', text: 'Begin the task described in your system prompt.' }])
-  assert.equal(Object.hasOwn(forked, 'agentOptions'), false, 'omitted model preserves the parent route and effort')
-  assert.equal(Object.hasOwn(forked, 'cwd'), false, 'omitted cwd preserves directory inheritance')
-  const forkSpec = JSON.parse(readFileSync(join(dir, 'subagent-forge', 'children', `${forked.childId}.json`), 'utf8'))
-  assert.equal(forkSpec.systemPrompt, '', 'fork inherits its persona')
-  assert.equal(forkSpec.canDelegate, true)
-
-  await fork.execute({ description: 'explicit fork', can_delegate: false, model_id: 'polza/z-ai/glm' }, exec)
-  assert.deepEqual(ctx.activations.at(-1).agentOptions, { provider: 'polza', model: 'z-ai/glm' })
-  await spawn.execute({ description: 'inherited spawn', can_delegate: false }, exec)
-  assert.equal(Object.hasOwn(ctx.activations.at(-1), 'agentOptions'), false)
-  await assert.rejects(() => fork.execute({ description: 'bad fork', system_prompt: 'no', can_delegate: false }, exec), /does not accept/u)
-  await assert.rejects(() => spawn.execute({ description: 'no caller', can_delegate: false }, { signal }), /requires a calling agent/u)
-  const beforeAbort = ctx.activations.length
-  const aborted = new AbortController()
-  aborted.abort()
-  await assert.rejects(() => spawn.execute({ description: 'cancelled', can_delegate: false }, { agent: parent, signal: aborted.signal }), { name: 'AbortError' })
-  assert.equal(ctx.activations.length, beforeAbort, 'cancelled calls do not start a child')
-  pass('spawn and fork use flat activation fields, preserve inheritance and forward model/cwd/effort')
-}
-
-// --- J: an intentionally empty saved allowlist remains inherit-only --------
-{
-  const dir = home('saved-empty')
-  mkdirSync(join(dir, 'subagent-forge'), { recursive: true })
-  const file = join(dir, 'subagent-forge', 'config.json')
-  const text = JSON.stringify({ models: [] })
-  writeFileSync(file, text, 'utf8')
-  const ctx = makeCtx({ llm: fakeLlm })
-  forge.createForge(ctx, baseConfig())
-  await tick()
-  assert.equal(readFileSync(file, 'utf8'), text)
-  assert.match(ctx.registered.get('spawn_agent').description, /none configured yet/u)
-  pass('a deliberately empty saved allowlist is not overwritten by discovery')
-}
-
-console.log(`\n${passed} compatibility checks passed`)
-await runStorageTests()
-await runBackendTests()

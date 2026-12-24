@@ -11,11 +11,11 @@ window.__ModuleLoader__.load({
 
     const DICT_EN = {
       title: 'Models agents may choose',
-      hint: 'Each entry is a model_id written as provider/model; the agent passes that exact value. The description is what the agent reads when it picks a model. An empty list allows only the parent route.',
+      hint: 'Agents use list_forge_models to read these IDs and descriptions. Enter each model_id as provider/model. An empty list lets subagents inherit only the parent’s model.',
       route: 'Model ID',
       description: 'Description for the agent',
       descriptionPlaceholder: 'What this model is good at — the agent reads this when choosing a model.',
-      noDescription: 'No description — the agent sees only this model_id.',
+      noDescription: 'No custom description. Add one to help agents choose between models.',
       add: 'Add model',
       discover: 'Add models from my providers',
       discovering: 'Reading providers…',
@@ -23,10 +23,14 @@ window.__ModuleLoader__.load({
       noneNew: 'Every advertised model is already in the list.',
       discoverFailed: 'Could not read the provider catalog.',
       remove: 'Remove',
-      grantHint: 'A delegation grant is given per launch: the agent states it on every call, and there is no default.',
+      grantHint: 'Each launch requires a unique name among siblings and an explicit can_delegate choice. Saving updates only the Forge model list.',
       save: 'Save',
       saving: 'Saving…',
-      saved: 'Saved. New sessions see the updated tool.',
+      saved: 'Saved in the DSH configuration.',
+      noEditor: 'The DSH configuration editor is unavailable in this profile.',
+      inactive: 'Forge is inactive. Reopen the plugin page.',
+      forbidden: 'Only the owner can manage models from the local DSH interface.',
+      invalidRoute: 'Use provider/model for each model ID.',
       notApplied: 'The server returned a different model list. Your draft was kept; reload the page to review the applied configuration.',
       invalidResponse: 'The server returned an invalid response.',
       loadFailed: 'Could not load the configuration.',
@@ -38,11 +42,11 @@ window.__ModuleLoader__.load({
 
     const DICT_RU = {
       title: 'Модели, доступные агентам',
-      hint: 'Каждая запись — это model_id в виде provider/model; агент передаёт именно это значение. Описание — то, что агент читает при выборе модели. Пустой список разрешает только маршрут родителя.',
+      hint: 'Агенты получают список моделей и их описания через list_forge_models. Укажите model_id в формате provider/model. Если список пуст, субагенты могут только наследовать модель родителя.',
       route: 'ID модели',
       description: 'Описание для агента',
       descriptionPlaceholder: 'Чем хороша эта модель — агент читает это при выборе.',
-      noDescription: 'Описания нет — агент видит только этот model_id.',
+      noDescription: 'Добавьте описание, чтобы агентам было проще выбрать модель.',
       add: 'Добавить модель',
       discover: 'Добавить модели из провайдеров',
       discovering: 'Читаем провайдеров…',
@@ -50,10 +54,14 @@ window.__ModuleLoader__.load({
       noneNew: 'Все объявленные модели уже в списке.',
       discoverFailed: 'Не удалось прочитать каталог провайдеров.',
       remove: 'Удалить',
-      grantHint: 'Право делегирования выдаётся на каждый запуск отдельно: его указывают в каждом вызове, значения по умолчанию нет.',
+      grantHint: 'При каждом запуске нужны имя, уникальное среди субагентов одного родителя, и явное значение can_delegate. При сохранении меняется только список моделей Forge.',
       save: 'Сохранить',
       saving: 'Сохраняем…',
-      saved: 'Сохранено. Новые сессии увидят обновлённый инструмент.',
+      saved: 'Список сохранён в настройках DSH.',
+      noEditor: 'В этом профиле недоступен редактор настроек DSH.',
+      inactive: 'Forge неактивен. Откройте страницу плагина заново.',
+      forbidden: 'Управлять моделями может только владелец через локальный интерфейс DSH.',
+      invalidRoute: 'Укажите ID каждой модели в формате provider/model.',
       notApplied: 'Сервер вернул другую конфигурацию. Черновик сохранён в форме; перезагрузите страницу, чтобы проверить применённое значение.',
       invalidResponse: 'Сервер вернул некорректный ответ.',
       loadFailed: 'Не удалось загрузить конфигурацию.',
@@ -67,7 +75,7 @@ window.__ModuleLoader__.load({
       page: { display: 'flex', flexDirection: 'column', gap: 16, color: 'var(--dsw-alias-label-primary)' },
       title: { fontSize: 15, fontWeight: 600, margin: 0 },
       hint: { margin: 0, fontSize: 12, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' },
-      row: { display: 'flex', gap: 8, alignItems: 'center' },
+      row: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', overflowWrap: 'anywhere' },
       input: {
         flex: 1, minWidth: 0, padding: '6px 8px', fontSize: 12,
         color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-base)',
@@ -130,7 +138,7 @@ window.__ModuleLoader__.load({
       if (value === null || typeof value !== 'object' || Array.isArray(value)) {
         throw new Error('configuration must be an object')
       }
-      return { ...value, models: normalize(value.models) }
+      return { models: normalize(value.models) }
     }
 
     function errorMessage(error) {
@@ -181,7 +189,12 @@ window.__ModuleLoader__.load({
         } catch {
           throw new Error(`${t('invalidResponse')} HTTP ${response.status}`)
         }
-        if (!response.ok) throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${response.status}`)
+        if (!response.ok) {
+          if (response.status === 403) throw new Error(t('forbidden'))
+          if (body?.code === 'FORGE_NO_EDITOR') throw new Error(t('noEditor'))
+          if (body?.code === 'FORGE_INACTIVE') throw new Error(t('inactive'))
+          throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${response.status}`)
+        }
         if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'value')) {
           throw new Error(t('invalidResponse'))
         }
@@ -259,13 +272,17 @@ window.__ModuleLoader__.load({
         if (operation === undefined) return
         try {
           const sent = configuration(current.state.value)
+          for (const { route } of sent.models) {
+            const slash = route.indexOf('/')
+            if (slash < 1 || slash === route.length - 1) throw new Error(t('invalidRoute'))
+          }
           const value = configuration(await request(ENDPOINT, operation, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ value: sent }),
           }))
-          // POST is synchronous: its applied value is the acknowledgement. Do
-          // not poll GET, which can race another editor or replace a newer draft.
+          // The POST waits for Config Editor. A follow-up GET could race a
+          // concurrent edit or read from a different plugin instance.
           if (JSON.stringify(value.models) !== JSON.stringify(sent.models)) throw new Error(t('notApplied'))
           finish(operation, { phase: 'ready', value, dirty: false, message: t('saved'), error: '' }, true)
         } catch (error) {

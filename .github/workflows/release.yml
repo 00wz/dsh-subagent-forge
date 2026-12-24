@@ -1,0 +1,88 @@
+name: Test and release Forge
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'release/**']
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: Publish the selected release tag to npm using a trusted publisher
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm test
+      - run: npm pack --ignore-scripts --dry-run
+      - name: Check release metadata
+        if: github.ref_type == 'tag'
+        run: node scripts/release-notes.mjs "$GITHUB_REF_NAME"
+      - name: Reject publication from a branch
+        if: inputs.publish_npm && github.ref_type != 'tag'
+        run: echo 'Select a release tag, not a branch.' >&2; exit 1
+
+  github-release:
+    needs: test
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Create the release with its installable package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/release-notes.mjs "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          archive=$(npm pack --silent --ignore-scripts)
+          gh release create "$GITHUB_REF_NAME" "$archive" --verify-tag \
+            --title "Subagent Forge ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"
+
+  npm-release:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && inputs.publish_npm
+    environment: npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify the GitHub asset against a fresh build of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive=$(npm pack --silent --ignore-scripts)
+          gh release download "$GITHUB_REF_NAME" --pattern "$archive" --dir "$RUNNER_TEMP/forge-release"
+          cmp "$archive" "$RUNNER_TEMP/forge-release/$archive"
+      - name: Publish the verified package via OIDC
+        run: npm publish "./dsh-subagent-forge-${GITHUB_REF_NAME#v}.tgz" --access public --ignore-scripts --registry=https://registry.npmjs.org/

@@ -19,9 +19,6 @@ const PACKAGE = 'dsh-subagent-forge'
 const copy = (value) => JSON.parse(JSON.stringify(value))
 const equalDeps = (a, b) => a !== undefined && b !== undefined && a.length === b.length && a.every((item, at) => Object.is(item, b[at]))
 const BASE = {
-  toolName: 'spawn_agent',
-  forkToolName: 'fork_agent',
-  blockBuiltinDelegation: true,
   models: [{ route: 'provider/base', description: 'Original description' }],
 }
 
@@ -32,7 +29,7 @@ function deferred () {
   return { promise, resolve, reject }
 }
 
-function createHarness () {
+function createHarness (language = 'en') {
   const hooks = []
   const effects = new Set()
   const requests = []
@@ -134,7 +131,7 @@ function createHarness () {
         locales.set(key, dictionary)
         return () => locales.delete(key)
       },
-      bind (namespace) { return (key) => locales.get(`${namespace}/en`)?.[key] ?? key },
+      bind (namespace) { return (key) => locales.get(`${namespace}/${language}`)?.[key] ?? key },
     },
     slots: {
       inject (name, callback) {
@@ -309,6 +306,41 @@ await test('load runs through the real module/slot/component and exposes the con
   assert.equal(save.style.background, 'var(--dsw-alias-button-primary-fill)')
   assert.equal(h.elements('input')[0].props.value, 'provider/base')
   assert.equal(h.elements('textarea')[0].props.value, 'Original description')
+  assert.match(text(h.tree), /list_forge_models/u)
+  assert.match(text(h.tree), /unique name.*can_delegate/u)
+  h.unmount()
+})
+
+await test('Russian model settings only post models; errors keep the draft available for retry', async () => {
+  const h = createHarness('ru')
+  h.render()
+  h.requests[0].respond({ value: { ...BASE, blockBuiltinDelegation: false, toolName: 'legacy' } })
+  await settle(h)
+  assert.match(text(h.tree), /list_forge_models/u)
+  assert.match(text(h.tree), /имя.*can_delegate/u)
+  assert.equal(h.elements('input')[0].props['aria-label'], 'ID модели')
+  h.elements('input')[0].props.onChange({ target: { value: 'bad' } })
+  h.render()
+  await h.button('Сохранить').props.onClick()
+  h.render()
+  assert.match(h.state.error, /Укажите ID каждой модели/u)
+  assert.equal(h.requests.length, 1, 'invalid route never reaches the host')
+  h.elements('input')[0].props.onChange({ target: { value: 'provider/model' } })
+  h.render()
+  const models = copy(h.state.value.models)
+  const saving = h.button('Сохранить').props.onClick()
+  assert.deepEqual(JSON.parse(h.requests[1].options.body), { value: { models } })
+  h.requests[1].respond({ code: 'FORGE_NO_EDITOR', error: 'unavailable' }, 503)
+  await saving
+  h.render()
+  assert.match(h.state.error, /недоступен редактор настроек DSH/u)
+  assert.equal(h.state.dirty, true)
+  const retry = h.button('Сохранить').props.onClick()
+  h.requests[2].respond({ value: { models } })
+  await retry
+  h.render()
+  assert.match(h.state.message, /Список сохранён в настройках DSH/u)
+  assert.equal(h.state.dirty, false)
   h.unmount()
 })
 
@@ -376,11 +408,11 @@ await test('save locks every control and rejects captured callbacks before reren
   h.render()
   assert.deepEqual(copy(h.state.value), draft, 'old callbacks also stay locked after rerender')
   assert.equal(h.requests.length, 2)
-  const applied = { ...draft, toolName: 'server-applied-tool', appliedByServer: true }
-  h.requests[1].respond({ value: applied })
+  assert.deepEqual(JSON.parse(h.requests[1].options.body), { value: { models: draft.models } })
+  h.requests[1].respond({ value: { ...draft, toolName: 'server-applied-tool', appliedByServer: true } })
   await saving
   await settle(h)
-  assert.deepEqual(copy(h.state.value), applied, 'use the applied POST value, not a captured draft')
+  assert.deepEqual(copy(h.state.value), draft, 'only the acknowledged models belong to this editor')
   assert.equal(h.state.dirty, false)
   assert.equal(h.state.phase, 'ready')
   assert.equal(h.state.error, '')

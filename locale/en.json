@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Subagent forge",
-    "description": "Start subagents with a per-child system prompt, a model from your allowlist, a reasoning effort, and an explicit grant to delegate further."
+    "description": "Start named subagents, assign roles and choose which agents can delegate further. Agents can look up allowed models and their descriptions with list_forge_models."
   }
 }

@@ -39,6 +39,14 @@ npm publish ./dsh-subagent-forge-2.0.0.tgz --access public --ignore-scripts
 npm view dsh-subagent-forge@2.0.0 version dist.integrity --registry=https://registry.npmjs.org/
 ```
 
-For subsequent releases, configure an [npm trusted publisher](https://docs.npmjs.com/trusted-publishers/) for `00wz/dsh-subagent-forge`, workflow `release.yml`, environment `npm`. Protect that GitHub environment with release-tag restrictions and approval as appropriate. In **Actions → Test and release Forge → Run workflow**, select the release **tag**, not a branch, and enable `publish_npm`. The job compares the GitHub asset to a fresh `npm pack` of the tag before using OIDC to publish. A mismatch stops the job; investigate rather than bypassing the check. No npm token is stored in this workflow.
+For subsequent releases, configure an [npm trusted publisher](https://docs.npmjs.com/trusted-publishers/) with publish permission for `00wz/dsh-subagent-forge`, workflow `release.yml`, environment `npm`. Protect that GitHub environment with release-tag restrictions and approval as appropriate. Trusted publishing requires npm 11.5.1+ and Node.js 22.14.0+; the publishing job uses Node.js 24.
+
+Once the workflow is on `main` and the GitHub release exists, dispatch it against the release **tag**, not a branch. Replace `vX.Y.Z` with the actual tag:
+
+```sh
+gh workflow run release.yml --ref vX.Y.Z -f publish_npm=true
+```
+
+The job compares the GitHub asset to a fresh `npm pack` of the tag before using OIDC to publish. A mismatch stops the job; investigate rather than bypassing the check. No npm token is stored in this workflow.
 
 After publication, verify a registry installation by package name in a disposable DSH profile. Registry installations can use **Versions** for subsequent compatible releases. A local tarball or Git installation does not switch to the registry automatically. Users who want this channel must select the package name when installing it after publication.

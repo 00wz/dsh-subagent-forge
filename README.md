@@ -80,6 +80,8 @@ Open **Plugins → Installed → Subagent forge** as the local owner. With no sa
 
 By default, Forge replaces `subagent`, `subagent_fork`, and `list_subagent_models`. It sets the shared DSH capacity default to 64 active descendants across the whole tree. User overrides take precedence. If a launch returns `ACTIVATION_LIMIT_REACHED`, reuse an existing agent or wait for capacity. Forge adds no fixed depth limit. Delegation never overrides DSH permissions or sandbox rules.
 
+A depth warning for a hidden built-in launcher does not apply to Forge. Forge removes those hints from the agent's current runtime context, not from saved history. With `blockBuiltinDelegation: false`, agents allowed to delegate can see both sets of tools and the native depth limit still applies to the native pair. A child without a grant cannot use either pair.
+
 ## What survives a restart
 
 Forge records the role and delegation choice in the child's own session log. A short notice tells the child whether it may delegate. A fork gets its own choice, independent of the parent's. Keep secrets out of prompts: the log and exports contain the role text.

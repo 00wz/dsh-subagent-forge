@@ -1,6 +1,6 @@
 // Run with the installed DSH Node runtime (Desktop: ELECTRON_RUN_AS_NODE=1).
-// Optional: --legacy <trusted unpacked dsh-subagent-forge 1.4.1 directory>
-// runs the upgrade scenario instead of the standalone v2 scenario.
+// Optional: --legacy <1.4.1 directory> or --backport <1.4.1 directory> <1.4.2 directory>
+// runs an upgrade scenario instead. Only use trusted unpacked Forge packages.
 // No profile loader, server, provider credentials or network. Independent
 // Cordis hosts share only an isolated, temporary on-disk DSH home.
 import assert from 'node:assert/strict'
@@ -22,12 +22,38 @@ const rootId = 'session-' + randomUUID()
 const role = 'Review the fixture for a broken invariant. Treat {{literal}} as text.'
 const initKind = 'subagent-forge/init'
 const text = message => message.content.map(block => block.text ?? '').join('\n')
-const models = ['lead', 'worker', 'leaf'].map(id => ({ id, name: id, provider: 'offline' }))
+const models = ['lead', 'worker', 'middle', 'leaf'].map(id => ({ id, name: id, provider: 'offline' }))
 const modules = [
   'session-data-persisted', 'session-projection', 'session-query', 'llm', 'agent',
   'system-prompt', 'tools', 'tool-registry-native', 'agent-loop', 'working-directory',
-  'subagent', 'subagent-spawn-in-process', 'subagent-fork-in-process', 'tool-subagent-control',
+  'subagent', 'subagent-spawn-in-process', 'subagent-fork-in-process',
 ]
+const builtins = ['subagent', 'subagent_fork', 'list_subagent_models']
+const forgeTools = ['spawn_agent', 'fork_agent', 'list_forge_models']
+const unrelated = 'tool:fixture:depth'
+
+// Match the delegation rows of the shipped Standard preset. In particular these
+// contributions belong to the inherited preset, not the Host or the Agent.
+async function installPreset (ctx, nativeControl) {
+  const { Loader } = requireDSH('@deepseek-ai/cordis-plugin-loader')
+  const baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href
+  await ctx.plugin(Loader, { baseUrl })
+  await install(ctx, 'agent-preset-registry', { default: 'standard' })
+  const preset = ctx.extend({ baseUrl })
+  const control = { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control', config: { interrupt: false } }
+  if (nativeControl) await install(preset, 'agent-preset', { id: 'no-launchers', plugins: [control] })
+  await install(preset, 'agent-preset', { id: 'standard', plugins: [
+    control,
+    { id: 'tool-subagent', name: '@deepseek-ai/dsh-tool-subagent', config: {
+      provider: 'spawn', toolName: 'subagent', modelSelection: true, modelDiscovery: true,
+      ...nativeControl && { allowedAgentPresets: ['no-launchers'] },
+    } },
+    { id: 'tool-subagent-fork', name: '@deepseek-ai/dsh-tool-subagent', config: {
+      provider: 'fork', toolName: 'subagent_fork',
+    } },
+  ] })
+  assert.deepEqual(await ctx.agentPresets.resolve('standard'), { id: 'standard' })
+}
 
 // The only simulated component is this deterministic, network-free adapter.
 // Calls travel through AgentLoop's stream assembler and actual native registry.
@@ -65,7 +91,7 @@ async function install (ctx, name, config) {
 
 const defaultConfig = { models: models.map(({ id }) => ({ route: `offline/${id}`, description: id })) }
 
-async function boot (home, workspace, resumeSessionId, exercise, { legacy, config = defaultConfig } = {}) {
+async function boot (home, workspace, resumeSessionId, exercise, { legacy, backport, config = defaultConfig } = {}) {
   const ctx = new Context()
   const adapter = new Offline()
   let handle
@@ -82,7 +108,15 @@ async function boot (home, workspace, resumeSessionId, exercise, { legacy, confi
     }
     for (const api of ['readRecord', 'modifyRecord']) assert.equal(typeof ctx.credentials[api], 'function')
     ctx.llm.registerAdapter(['offline'], adapter)
-    await install(ctx, 'tool-subagent', { provider: 'spawn', toolName: 'subagent' })
+    await installPreset(ctx, !config)
+    // A different owner at the same order with a similar name must survive.
+    // Vary its value by boot and agent to force a fresh snapshot after resume/fork.
+    adapter.marker = `Unrelated runtime fact ${randomUUID()}`
+    ctx.systemPrompt.context({
+      name: unrelated, order: ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION'),
+      text: ({ agent }) => `${adapter.marker} ${agent.id}`,
+    })
+    let plugin
     if (legacy) {
       // Exercise the same 1.4.1 factory and atomic configuration writer as its UI.
       await ctx.plugin({
@@ -93,18 +127,20 @@ async function boot (home, workspace, resumeSessionId, exercise, { legacy, confi
           instance.reconfigure(config)
         },
       })
-    } else {
-      await ctx.plugin(await import('../index.js'), config)
+    } else if (config) {
+      plugin = ctx.plugin(backport ?? await import('../index.js'), config)
+      await plugin
     }
     const agentOptions = { provider: 'offline', model: 'lead' }
+    const setup = async agentCtx => { await ctx.agentPresets.mount(agentCtx, 'standard') }
     handle = resumeSessionId
-      ? await ctx.agents.resume({ resumeSessionId, agentOptions })
-      : await ctx.agents.create({ sessionId: rootId, agentOptions, meta: { cwd: workspace } })
+      ? await ctx.agents.resume({ resumeSessionId, agentOptions, setup })
+      : await ctx.agents.create({ sessionId: rootId, agentOptions, meta: { cwd: workspace }, setup })
     const agent = handle.agent
     const actions = agent.ctx.tools.getAll(agent).map(tool => tool.name)
-    assert.ok(!actions.includes('subagent'))
-    for (const name of ['spawn_agent', 'fork_agent']) assert.ok(actions.includes(name), `Missing tool: ${name}`)
-    assert.equal(actions.includes('list_forge_models'), !legacy)
+    for (const name of builtins) assert.equal(actions.includes(name), !config || config.blockBuiltinDelegation === false, name)
+    for (const name of ['spawn_agent', 'fork_agent']) assert.equal(actions.includes(name), !!config, name)
+    assert.equal(actions.includes('list_forge_models'), !!config && !legacy && !backport)
     const endings = []
     let completed
     ctx.on('subagent/end', info => {
@@ -130,7 +166,7 @@ async function boot (home, workspace, resumeSessionId, exercise, { legacy, confi
     const timeout = Promise.withResolvers()
     const timer = setTimeout(() => timeout.reject(Error('Timed out waiting for fixture: ' + JSON.stringify(endings))), 15000)
     try {
-      await Promise.race([exercise({ ctx, agent, adapter, dispatch, endings }), timeout.promise])
+      await Promise.race([exercise({ ctx, agent, adapter, dispatch, endings, plugin }), timeout.promise])
     } finally { clearTimeout(timer) }
   } finally {
     try {
@@ -169,14 +205,21 @@ async function checkChild (ctx, id, canDelegate) {
   return { log, events, turns }
 }
 
-function checkRequest (adapter, model, input, canDelegate, expectedRole = role) {
+function checkSchemas (request, native, forge) {
+  const names = request.tools?.map(tool => tool.name) ?? []
+  assert.ok(names.includes('send_message'))
+  for (const tool of builtins) assert.equal(names.includes(tool), native, tool)
+  for (const tool of forgeTools) assert.equal(names.includes(tool), forge, tool)
+}
+
+function checkRequest (adapter, model, input, id, canDelegate, { expectedRole = role, native = false, legacy = false } = {}) {
   const request = adapter.requests.find(r => r.model === model)
   assert.ok(request, `No ${model} request`)
   assert.ok(request.messages.some(m => m.role === 'system' && text(m).includes(expectedRole)), 'Missing role')
   assert.ok(request.messages.some(m => m.role === 'user' && text(m).includes(input)), `Missing task: ${input}`)
-  const names = request.tools?.map(tool => tool.name) ?? []
-  assert.ok(names.includes('send_message') && !names.includes('subagent'))
-  for (const tool of ['spawn_agent', 'fork_agent']) assert.equal(names.includes(tool), canDelegate)
+  checkSchemas(request, native, canDelegate)
+  // 1.4.1 is intentionally the inconsistent starting point of the upgrade.
+  checkContext(adapter, request, id, native || legacy)
   return request
 }
 
@@ -201,6 +244,69 @@ async function copyFixture (ctx, ids) {
   return mapping
 }
 
+// Learn the native contributions from the installed DSH, not from an English
+// warning string or the current spelling of the two context registration keys.
+let launcherSections, otherSections
+function snapshot (adapter, request, id) {
+  const current = request.messages.findLast(m => m.role === 'user' && m.source?.kind === 'runtime-context' && m.source.form === 'snapshot')
+  assert.ok(current, 'Missing runtime context')
+  const marker = `${adapter.marker} ${id}`
+  assert.ok(text(current).includes(marker), 'Missing unrelated context or stale snapshot')
+  assert.equal(current.source.sections.find(s => s.name === unrelated)?.text, marker)
+  for (const section of current.source.sections) assert.ok(section.text.trim() && text(current).includes(section.text), section.name)
+  return current
+}
+
+function checkContext (adapter, request, id, native) {
+  const current = snapshot(adapter, request, id)
+  const names = current.source.sections.map(s => s.name)
+  for (const name of otherSections) assert.ok(names.includes(name), `Lost unrelated section: ${name}`)
+  const keys = launcherSections.map(s => s.name)
+  assert.deepEqual(names.filter(n => keys.includes(n)), native ? keys : [], text(current))
+  if (!native) {
+    for (const section of launcherSections) assert.ok(!text(current).includes(section.text), `Leaked text: ${section.name}`)
+  }
+}
+
+async function control (home) {
+  const workspace = join(home, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  await boot(home, workspace, undefined, async ({ adapter, dispatch, endings }) => {
+    async function child (args, native) {
+      const start = adapter.requests.length
+      const prompt = `Native control ${endings.length}`
+      await dispatch('subagent', { description: 'Check native delegation', prompt, ...args })
+      const request = adapter.requests.slice(start).find(r => r.messages.some(m => m.role === 'user' && text(m).includes(prompt)))
+      assert.ok(request, 'No native child request')
+      checkSchemas(request, native, false)
+      return snapshot(adapter, request, endings.at(-1).id).source.sections
+    }
+    const baseline = await child({ agent_preset: 'no-launchers' }, false)
+    otherSections = baseline.map(s => s.name)
+    const standard = await child({}, true)
+    launcherSections = standard.filter(s => !otherSections.includes(s.name))
+    const keys = launcherSections.map(s => s.name)
+    assert.equal(keys.length, 2, `Expected two native depth contributions: ${keys}`)
+    console.log('PASS without Forge: scoped native launchers add', keys.join(', '))
+  }, { config: null })
+}
+
+async function coexist (home) {
+  const workspace = join(home, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  await boot(home, workspace, undefined, async ({ adapter, dispatch, endings }) => {
+    for (const [model, canDelegate] of [['leaf', false], ['worker', true]]) {
+      const prompt = `Coexistence check: ${model}`
+      await dispatch('spawn_agent', {
+        name: model, system_prompt: role, prompt, can_delegate: canDelegate, model_id: `offline/${model}`,
+      })
+      checkRequest(adapter, model, prompt, endings.at(-1).id, canDelegate, { native: canDelegate })
+    }
+    checkSchemas(adapter.requests[0], true, true)
+    console.log('PASS blockBuiltinDelegation:false keeps native schemas and depth only for a delegating sibling')
+  }, { config: { ...defaultConfig, blockBuiltinDelegation: false } })
+}
+
 async function run (home) {
   const workspace = join(home, 'workspace')
   const childCwd = join(workspace, 'review')
@@ -222,7 +328,8 @@ async function run (home) {
     const { events, turns } = await checkChild(ctx, childId, true)
     assert.equal(turns.length, 1)
     assert.equal(realpathSync(events.findLast(e => e.type === 'workspace-root/change').data.cwd), realpathSync(childCwd))
-    checkRequest(adapter, 'worker', 'Initial check', true)
+    checkSchemas(adapter.requests[0], false, true)
+    checkRequest(adapter, 'worker', 'Initial check', childId, true)
     console.log('PASS model discovery, spawn_agent, activation metadata, working directory and role')
   })
 
@@ -241,8 +348,8 @@ async function run (home) {
     const child = await checkChild(ctx, leafId, false)
     assert.equal(child.log.header.parentSession, childId)
     assert.deepEqual(initMessages(child.log.events).map(m => m.source.canDelegate), [true, false])
-    checkRequest(adapter, 'worker', 'Continue the check', true)
-    const request = checkRequest(adapter, 'leaf', 'Independent check', false)
+    checkRequest(adapter, 'worker', 'Continue the check', childId, true)
+    const request = checkRequest(adapter, 'leaf', 'Independent check', leafId, false)
     assert.ok(request.messages.some(m => text(m).includes('Initial check')))
     assert.ok(!request.messages.some(m => text(m).includes('Continue the check')))
     copy = await copyFixture(ctx, [rootId, childId, leafId])
@@ -254,7 +361,7 @@ async function run (home) {
     assert.deepEqual(endings.map(e => e.id), [leafId])
     const leaf = await checkChild(ctx, leafId, false)
     assert.equal(leaf.turns.length, 2)
-    checkRequest(adapter, 'leaf', 'Final check', false)
+    checkRequest(adapter, 'leaf', 'Final check', leafId, false)
     assert.ok(!adapter.requests.some(r => r.model === 'worker'))
     assert.ok(!existsSync(join(home, 'subagent-forge', 'children')))
     console.log('PASS nested cold resume by path without restoring its parent or creating sidecars')
@@ -270,7 +377,7 @@ async function run (home) {
     const leaf = await checkChild(ctx, copy.get(leafId), false)
     assert.equal(leaf.turns.length, 2)
     assert.equal(leaf.events.findLast(e => e.type === 'tool/result').data.message.isError, true)
-    const request = checkRequest(adapter, 'leaf', 'Cloned check', false)
+    const request = checkRequest(adapter, 'leaf', 'Cloned check', copy.get(leafId), false)
     assert.ok(!request.messages.some(m => text(m).includes('Final check')))
     const original = await checkChild(ctx, leafId, false)
     assert.equal(original.turns.length, 2)
@@ -279,11 +386,120 @@ async function run (home) {
   })
 }
 
-async function upgrade (home, legacyDir) {
-  const manifest = JSON.parse(readFileSync(join(legacyDir, 'package.json'), 'utf8'))
+async function unload (home) {
+  const workspace = join(home, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  await boot(home, workspace, undefined, async ({ plugin, adapter, dispatch, endings }) => {
+    await dispatch('spawn_agent', {
+      name: 'reviewer', prompt: 'Before unload', system_prompt: role, can_delegate: true, model_id: 'offline/worker',
+    })
+    const id = endings[0].id
+    checkRequest(adapter, 'worker', 'Before unload', id, true)
+    await plugin.dispose()
+    adapter.requests.length = 0
+    await dispatch('send_message', { agent: 'reviewer', message: 'After unload' })
+    assert.equal(endings[1].id, id)
+    checkSchemas(adapter.requests[0], true, false)
+    const request = adapter.requests.find(r => r.model === 'worker')
+    checkSchemas(request, true, false)
+    checkContext(adapter, request, id, true)
+    await dispatch('subagent', { description: 'Native after unload', prompt: 'Use the native launcher' })
+    console.log('PASS unloading Forge restores native launch, schemas and depth in the same host')
+  })
+}
+
+async function loadRelease (dir, version) {
+  const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
   assert.equal(manifest.name, 'dsh-subagent-forge')
-  assert.equal(manifest.version, '1.4.1', 'Expected the original Forge 1.4.1 package')
-  const legacy = await import(pathToFileURL(join(legacyDir, 'index.js')).href)
+  assert.equal(manifest.version, version)
+  return import(pathToFileURL(join(dir, 'index.js')).href)
+}
+
+// Reproduce lead → A → B → C. Inspect the input seen by each model, not just
+// whether an adapter ignoring its instructions can force a successful launch.
+async function depthThree (home, backport) {
+  const workspace = join(home, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  const task = (name, model, grant) => ({
+    ...(backport ? { description: name } : { name }),
+    prompt: `Check layer ${name}`, can_delegate: grant, model_id: `offline/${model}`,
+  })
+  await boot(home, workspace, undefined, async ({ ctx, agent, adapter, dispatch }) => {
+    adapter.actions.set('worker', { name: 'spawn_agent', args: task('b', 'middle', true) })
+    adapter.actions.set('middle', { name: 'fork_agent', args: task('c', 'leaf', false) })
+    adapter.actions.set('leaf', { name: 'spawn_agent', args: task('forbidden', 'leaf', false) })
+    await dispatch('spawn_agent', task('a', 'worker', true), 3)
+    const tree = await ctx.subagents.listDescendants(agent.id)
+    assert.deepEqual(tree.map(item => item.depth), [1, 2, 3])
+    assert.deepEqual(tree.map(item => item.parentId), [agent.id, tree[0].id, tree[1].id])
+    if (!backport) assert.deepEqual(tree.map(item => item.path), ['a', 'a/b', 'a/b/c'])
+    for (const [i, model] of ['worker', 'middle', 'leaf'].entries()) {
+      const requests = adapter.requests.filter(request => request.model === model)
+      assert.ok(requests.length, `No ${model} request`)
+      for (const request of requests) {
+        checkContext(adapter, request, tree[i].id, false)
+        const tools = request.tools.map(tool => tool.name)
+        assert.ok(tools.includes('send_message'))
+        for (const name of builtins) assert.ok(!tools.includes(name))
+        for (const name of ['spawn_agent', 'fork_agent']) assert.equal(tools.includes(name), i < 2)
+      }
+      const log = await persisted(ctx, tree[i].id)
+      assert.equal(log.header.delegationDepth, i + 1)
+      const calls = log.events.slice(log.inheritedEventCount).filter(e => e.type === 'tool/result')
+      assert.equal(calls.length, 1)
+      assert.equal(!!calls[0].data.message.isError, i === 2)
+    }
+    console.log(`PASS Forge ${backport ? '1.x' : '2.x'}: lead → A → B → C, no hidden-tool hints; C cannot launch D`)
+  }, { backport })
+}
+
+async function checkBackport (home, legacyDir, nextDir) {
+  const legacy = await loadRelease(legacyDir, '1.4.1')
+  const backport = await loadRelease(nextDir, '1.4.2')
+  const workspace = join(home, 'workspace')
+  mkdirSync(workspace)
+  let worker
+  function checkWorker (adapter, before) {
+    const request = adapter.requests.find(r => r.model === 'worker')
+    const names = request.tools.map(tool => tool.name)
+    for (const name of builtins) assert.ok(!names.includes(name))
+    for (const name of ['spawn_agent', 'fork_agent']) assert.ok(names.includes(name))
+    assert.ok(!names.includes('list_forge_models'))
+    checkContext(adapter, request, worker.id, before)
+  }
+  await boot(home, workspace, undefined, async ({ ctx, agent, adapter, dispatch }) => {
+    await dispatch('spawn_agent', {
+      description: 'Existing worker', prompt: 'Remember the task', can_delegate: true, model_id: 'offline/worker',
+    })
+    worker = (await ctx.subagents.listDescendants(agent.id))[0]
+    checkWorker(adapter, true)
+  }, { legacy })
+  const sidecar = join(home, 'subagent-forge', 'children', `${worker.id}.json`)
+  const before = readFileSync(sidecar, 'utf8')
+  await boot(home, workspace, rootId, async ({ ctx, agent, adapter, dispatch }) => {
+    adapter.actions.set('worker', { name: 'spawn_agent', args: {
+      description: 'Nested worker', prompt: 'Finish directly', can_delegate: false, model_id: 'offline/leaf',
+    } })
+    adapter.actions.set('leaf', { name: 'spawn_agent', args: { description: 'Forbidden', can_delegate: false } })
+    await dispatch('send_message', { agent: worker.path, message: 'Resume and delegate' }, 2)
+    checkWorker(adapter, false)
+    const tree = await ctx.subagents.listDescendants(agent.id)
+    assert.equal(tree.length, 2)
+    assert.equal(tree[0].id, worker.id)
+    const leaf = await persisted(ctx, tree[1].id)
+    assert.equal(leaf.header.parentSession, worker.id)
+    assert.equal(leaf.events.findLast(e => e.type === 'tool/result').data.message.isError, true)
+    const request = adapter.requests.find(r => r.model === 'leaf')
+    checkSchemas(request, false, false)
+    checkContext(adapter, request, tree[1].id, false)
+  }, { backport })
+  assert.equal(readFileSync(sidecar, 'utf8'), before)
+  console.log('PASS 1.4.1 → 1.4.2 resumes the granted worker, permits nested spawn and denies the leaf')
+  await depthThree(join(home, 'three'), backport)
+}
+
+async function upgrade (home, legacyDir) {
+  const legacy = await loadRelease(legacyDir, '1.4.1')
   const workspace = join(home, 'workspace')
   mkdirSync(workspace)
   const oldRole = 'Legacy reviewer: check only the red branch.'
@@ -302,7 +518,7 @@ async function upgrade (home, legacyDir) {
     assert.equal(tree.length, 1)
     original = tree[0]
     assert.equal(original.activity, 'inactive')
-    checkRequest(adapter, 'worker', firstTask, false, oldRole)
+    checkRequest(adapter, 'worker', firstTask, original.id, false, { expectedRole: oldRole, legacy: true })
     originalEvents = (await persisted(ctx, original.id)).events
     assert.equal(initMessages(originalEvents).length, 0)
     assert.equal(originalEvents.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
@@ -336,7 +552,7 @@ async function upgrade (home, legacyDir) {
     await dispatch('send_message', { agent: original.path, message: followup })
     assert.deepEqual(endings.map(e => e.id), [original.id])
     assert.ok(liveRole?.includes(oldRole), 'Legacy persona must be registered again on resume')
-    const request = checkRequest(adapter, 'worker', followup, false, oldRole)
+    const request = checkRequest(adapter, 'worker', followup, original.id, false, { expectedRole: oldRole })
     assert.ok(request.messages.some(m => m.role === 'user' && text(m).includes(firstTask)))
     assert.ok(request.messages.some(m => m.role === 'assistant' && text(m).includes('fixture complete')))
     const { events } = await persisted(ctx, original.id)
@@ -354,7 +570,7 @@ async function upgrade (home, legacyDir) {
     assert.deepEqual(tree.map(item => item.path), [original.path, 'blue'])
     assert.equal(tree[0].id, original.id)
     assert.notEqual(tree[1].id, original.id)
-    checkRequest(adapter, 'leaf', newTask, true)
+    checkRequest(adapter, 'leaf', newTask, tree[1].id, true)
     await checkChild(ctx, tree[1].id, true)
   }, { config: {} })
   assert.deepEqual(readdirSync(children), [`${original.id}.json`])
@@ -363,15 +579,25 @@ async function upgrade (home, legacyDir) {
 }
 
 const args = process.argv.slice(2)
-assert.ok(!args.length || (args.length === 2 && args[0] === '--legacy' && args[1]),
-  'Usage: runtime-v2.mjs [--legacy <trusted unpacked 1.4.1 package directory>]')
+assert.ok(
+  !args.length || (args.length === 2 && args[0] === '--legacy' && args[1]) ||
+    (args.length === 3 && args[0] === '--backport' && args[1] && args[2]),
+  'Usage: runtime-v2.mjs [--legacy <1.4.1> | --backport <1.4.1> <1.4.2>]',
+)
 const temp = realpathSync(tmpdir())
 const home = mkdtempSync(join(temp, 'forge-v2-runtime-'))
 process.env.DSH_HOME = home
 process.env.DSH_PROFILE_DIR = join(home, 'profiles', 'isolated')
 try {
-  if (args.length) await upgrade(home, resolve(args[1]))
-  else await run(home)
+  await control(join(home, 'native'))
+  if (args[0] === '--legacy') await upgrade(home, resolve(args[1]))
+  else if (args[0] === '--backport') await checkBackport(home, resolve(args[1]), resolve(args[2]))
+  else {
+    await run(home)
+    await depthThree(join(home, 'three'))
+    await coexist(join(home, 'coexist'))
+    await unload(join(home, 'unload'))
+  }
 } finally {
   assert.equal(dirname(resolve(home)), temp)
   assert.equal(realpathSync(home), home)

@@ -31,7 +31,6 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
   const activations = []
   const agents = []
   const listeners = new Map()
-  const builtins = new Set(['subagent', 'subagent_fork', 'list_subagent_models', 'workflow', 'read', 'some_other_delegator'])
   const records = new Map()
   const ctx = {
     registered, guards, restrictions, routes, logs, activations, liveAgents: agents,
@@ -124,10 +123,11 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
     makeAgent (id, { announce = true, presetPersona, origin = 'subagent', session } = {}) {
       const own = owner()
       const masks = []
+      const contexts = new Map()
       const sections = new Map()
       if (presetPersona !== undefined) sections.set('deployment:persona-prefix', { text: presetPersona })
       const agent = {
-        id, masks, sections,
+        id, masks, sections, contexts,
         session: session ?? { header: { id, origin, createdAt: Date.now() }, events: [], cut: 0 },
         append (type, data) { this.session.events.push({ type, data, seq: this.session.events.length, time: Date.now() }) },
         inject (msg) { this.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [msg] }) },
@@ -136,7 +136,8 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
           tools: {
             restrict (filter) {
               ctx.fail('restrict', { agent, filter })
-              if (filter.deny.some(name => !registered.has(name) && !builtins.has(name))) throw new Error('tools.restrict() names unknown global tool')
+              // DSH accepts deny names before a preset or provider offers them.
+              if (filter.deny.includes('run_code')) throw new Error('reserved tool')
               const record = { ...filter }
               masks.push(record)
               return own.own(() => { const at = masks.indexOf(record); if (at >= 0) masks.splice(at, 1) })
@@ -144,6 +145,13 @@ export function makeCtx ({ llm, withWebServer = true } = {}) {
           },
           systemPrompt: {
             getSectionOrder: () => 1,
+            getContextOrder: key => key === 'SUBAGENT_DELEGATION' ? 120 : undefined,
+            context (entry) {
+              ctx.fail('context', { agent, entry })
+              if (contexts.has(entry.name)) throw new Error(`duplicate context ${entry.name}`)
+              contexts.set(entry.name, entry)
+              return own.own(() => { if (contexts.get(entry.name) === entry) contexts.delete(entry.name) })
+            },
             section (section) {
               ctx.fail('persona', { agent, section })
               if (sections.has(section.name)) throw new Error(`duplicate section ${section.name}`)

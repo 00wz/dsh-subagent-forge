@@ -52,6 +52,37 @@ export async function runBackendTests () {
       assert.throws(() => instance.reconfigure(base), /disposed/u)
     })
     function awaitableCleanup (instance) { assert.equal(instance.dispose(), instance.dispose()) }
+    await check('only hidden DSH launchers lose their depth context, including across live switches', ({ ctx, boot, storage }) => {
+      storage.writeSpec('worker', { systemPrompt: '', canDelegate: true })
+      const worker = ctx.makeAgent('worker')
+      const leaf = ctx.makeAgent('leaf')
+      const app = boot()
+      const depth = ['tool:subagent:depth', 'tool:subagent_fork:depth']
+      function checkScope (agent, hidden) {
+        assert.deepEqual([...agent.contexts.keys()], hidden ? depth : [])
+        for (const { order, text } of agent.contexts.values()) {
+          assert.equal(order, 120)
+          assert.equal(text, '')
+        }
+        for (const name of ['subagent', 'subagent_fork']) {
+          assert.equal(agent.masks.some(mask => mask.deny.includes(name)), hidden)
+          assert.equal(ctx.guards.some(guard => guard({ agent, name })), hidden)
+        }
+      }
+      checkScope(worker, true)
+      checkScope(leaf, true)
+      app.reconfigure({ ...base, blockBuiltinDelegation: false })
+      checkScope(worker, false)
+      checkScope(leaf, true)
+      app.reconfigure({ ...base, blockedTools: ['unrelated', 'subagent'], toolName: 'custom_spawn' })
+      checkScope(worker, true)
+      assert.ok(worker.masks.some(mask => mask.deny.includes('unrelated')))
+      leaf.dispose()
+      assert.equal(leaf.contexts.size, 0)
+      checkScope(worker, true)
+      app.dispose()
+      checkScope(worker, false)
+    })
     await check('preset fallback, normal roots and unknown children', ({ ctx, boot, storage }) => {
       storage.writeSpec('known', { systemPrompt: 'additional', canDelegate: true })
       const root = ctx.makeAgent('lead', { origin: 'root' })
@@ -67,6 +98,20 @@ export async function runBackendTests () {
       assert.equal(known.sections.size, 1)
       assert.equal(known.sections.get('deployment:persona-prefix').text, 'preset')
     })
+    await check('an agent-local context conflict preserves its owner and cannot weaken policy', ({ ctx, boot }) => {
+      const child = ctx.makeAgent('unknown')
+      const other = { name: 'tool:subagent:depth', order: 120, text: 'Private policy' }
+      child.ctx.systemPrompt.context(other)
+      const app = boot()
+      assert.equal(child.contexts.get(other.name), other)
+      assert.equal(child.contexts.get('tool:subagent_fork:depth').text, '')
+      assert.ok(ctx.logs.some(line => line.includes(other.name)))
+      assert.ok(child.masks.some(mask => mask.deny.includes('spawn_agent')))
+      assert.ok(ctx.guards.some(guard => guard({ agent: child, name: 'subagent' })))
+      assert.equal(ctx.makeAgent('sibling').contexts.get(other.name).text, '')
+      app.dispose()
+      assert.deepEqual([...child.contexts.values()], [other])
+    })
     await check('partial acquisition rolls back tools, masks and role', ({ ctx, boot, storage }) => {
       storage.writeSpec('agent', { systemPrompt: 'review', canDelegate: false })
       const agent = ctx.makeAgent('agent')
@@ -75,6 +120,7 @@ export async function runBackendTests () {
         assert.throws(boot, /acquisition failed/u)
         assert.equal(ctx.registered.size, 0)
         assert.equal(agent.masks.length, 0)
+        assert.equal(agent.contexts.size, 0)
         assert.equal(agent.sections.size, 0)
         assert.equal(ctx.guards.length, 0)
       }

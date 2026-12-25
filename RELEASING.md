@@ -19,7 +19,11 @@ if ($LASTEXITCODE) { throw 'DSH runtime test failed' }
 if ($LASTEXITCODE) { throw 'Upgrade test failed' }
 ```
 
-The first run covers creation, nested forks, cold resume and a re-keyed test tree in the same home. The second runs the 1.4.1 code, then restores its child and creates a 2.x child under the same isolated home. Neither run replaces a manual smoke test of the actual Plugins page, model-list save, restart and Trajectory in a disposable Desktop profile.
+The first run covers creation, nested forks, cold resume, a re-keyed test tree, coexistence with native delegation and hot unload. The second runs 1.4.1, then restores its child and creates a 2.x child under the same isolated home. To test the 1.x maintenance package instead, run the second command with `--backport $legacy 'C:\path\to\unpacked\1.4.2\package'` in place of `--legacy $legacy`. These tests do not replace a manual smoke test of the Plugins page, model-list save, restart and Trajectory in a disposable Desktop profile.
+
+### Delegation compatibility check
+
+Run the standalone suite on each target DSH update, not just `npm test`. Both the default and `--backport` suites exercise `lead → A → B → C` through real spawn and fork calls: A and B may delegate, C must be denied a fourth launch. They inspect every model request in that chain, not only the resulting tree. It compares real model requests with and without the preset's native launchers to identify their context contributions independently of Forge. It checks the latest snapshot because older messages are immutable. If the control changes, review the installed `dsh-tool-subagent` registration and the scoped adapter in `lib/registration.js` before releasing. `systemPrompt.context` is public; the `tool:<name>:depth` key convention belongs to the native plugin. If DSH starts filtering those contexts by tool visibility itself, test without the adapter and retire redundant overrides. Do not mask an entire context order or match the warning text.
 
 ## GitHub Releases
 

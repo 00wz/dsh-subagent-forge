@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.1
+
+- Fixed conflicting depth instructions in delegated sessions. Forge now hides the built-in launchers' runtime hints in the same agent scope as their tool schemas. Visible native launchers keep their own limits. This does not change `can_delegate`, capacity, or DSH permissions.
+- No migration from 2.0.0. Existing history is not edited; DSH refreshes the current runtime context on the next step. For upgrades from 1.x, follow the 2.0.0 instructions below.
+
 ## 2.0.0
 
 ### Upgrading from 1.x
